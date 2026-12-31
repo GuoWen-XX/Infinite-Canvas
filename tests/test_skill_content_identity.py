@@ -208,7 +208,8 @@ class SkillContentIdentityTests(unittest.TestCase):
 
     def test_skill_detail_returns_content_digest(self):
         detail = asyncio.run(main.api_skill_detail("custom", "ink-skill"))
-        expected = hashlib.sha256(self.source().encode("utf-8")).hexdigest()
+        with open(self.skill_md, "rb") as source:
+            expected = hashlib.sha256(source.read()).hexdigest()
         self.assertEqual(detail["content_sha256"], expected)
 
     def test_preview_rejects_missing_variant_id(self):

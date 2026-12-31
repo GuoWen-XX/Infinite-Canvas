@@ -1912,9 +1912,20 @@ async def static_page_no_cache(page_name: str):
         return FileResponse(path)
     raise HTTPException(status_code=404, detail="Not Found")
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
-app.mount("/assets", StaticFiles(directory=ASSETS_DIR), name="assets")
+class CanvasStaticFiles(StaticFiles):
+    def lookup_path(self, path):
+        try:
+            return super().lookup_path(path)
+        except OSError as exc:
+            # Windows rejects decoded '?' and other invalid filename syntax.
+            if getattr(exc, "winerror", None) == 123:
+                return "", None
+            raise
+
+
+app.mount("/static", CanvasStaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/output", CanvasStaticFiles(directory=OUTPUT_DIR), name="output")
+app.mount("/assets", CanvasStaticFiles(directory=ASSETS_DIR), name="assets")
 
 # --- Pydantic 模型 ---
 
@@ -16845,6 +16856,8 @@ def volcengine_video_prompt_text(prompt, aspect_ratio="", duration=None):
 @app.post("/api/canvas-video")
 async def canvas_video(payload: CanvasVideoRequest):
     provider = get_api_provider(payload.provider_id)
+    if provider["id"] == "kaggle-h3" and (payload.images or payload.videos or payload.audios):
+        raise HTTPException(status_code=400, detail="Kaggle MiniMax H3 目前只支持文生视频，请移除图片、视频和音频参考输入。")
     if is_jimeng_provider(provider):
         return await generate_jimeng_video(payload, provider)
     if is_runninghub_provider(provider):
