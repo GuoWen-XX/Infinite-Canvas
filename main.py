@@ -32,12 +32,12 @@ import shlex
 import functools
 import html
 import xml.etree.ElementTree as ET
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Literal
 from threading import Lock, Thread
 import httpx
 from PIL import Image, ImageOps
 from io import BytesIO
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header, Request
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header, Request, APIRouter, Depends
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response, StreamingResponse, JSONResponse
@@ -279,6 +279,19 @@ async def canvas_http_access_boundary(request: Request, call_next):
     # '#'/'?' filenames (encoded as %23/%3F on the wire), letting a signature
     # for /assets/a.png authorize /assets/a.png#private.png.
     media_path = request.scope.get("path", "")
+    if media_path == "/api/muse-video" or media_path.startswith("/api/muse-video/"):
+        try:
+            url_host = urllib.parse.urlsplit("http://" + host)
+            local_peer = (
+                client_host in {"127.0.0.1", "::1"}
+                and url_host.hostname in {"localhost", "127.0.0.1", "::1"}
+            ) or (client_host == "testclient" and url_host.hostname == "testserver")
+            origin = request.headers.get("origin")
+            same_origin = not origin or origin.lower() == f"{request.url.scheme}://{url_host.netloc.lower()}"
+        except ValueError:
+            local_peer = same_origin = False
+        if not (local_peer and same_origin):
+            return JSONResponse(status_code=403, content={"detail": "Muse video requires localhost access"})
     # Permit only signed, expiring reads of individual media files by cloud
     # services; this is not a bearer password for other studio endpoints.
     if (request.method in {"GET", "HEAD"}
@@ -7956,6 +7969,137 @@ def output_file_from_url(url):
         if path and os.path.isfile(path):
             return path
     return None
+
+# Muse web video routes share one persisted queue per server process.
+from muse_video_queue import MuseJobError, MuseVideoQueue
+
+
+class MuseAccountBody(BaseModel):
+    account_id: str
+    account_label: str
+
+
+class MuseImageBody(BaseModel):
+    path_or_url: str = Field(min_length=1)
+    role: Literal["reference_image", "reference", "first_frame", "last_frame", "character", "product", "scene"]
+    name: str = ""
+
+
+class MuseJobBody(BaseModel):
+    canvas_id: str = Field(min_length=1)
+    node_id: str = Field(min_length=1)
+    output_node_id: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
+    aspect_ratio: str = Field(pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")
+    duration_sec: int = Field(gt=0)
+    images: list[MuseImageBody] = Field(default_factory=list)
+
+
+class MuseImportBody(BaseModel):
+    path: str = Field(min_length=1)
+
+
+_muse_queue = None
+_muse_queue_lock = Lock()
+
+
+def get_muse_queue(request: Request):
+    global _muse_queue
+    if request.client is None or request.client.host not in {"127.0.0.1", "::1", "testclient"}:
+        raise HTTPException(403, "Muse video requires localhost access")
+    with _muse_queue_lock:
+        if _muse_queue is None:
+            try:
+                _muse_queue = MuseVideoQueue(BASE_DIR, image_resolver=output_file_from_url)
+            except MuseJobError as exc:
+                raise HTTPException(exc.status, str(exc)) from exc
+        return _muse_queue
+
+
+@app.on_event("startup")
+def resume_muse_video_queue():
+    global _muse_queue
+    if os.path.isfile(os.path.join(DATA_DIR, "muse_video_jobs.json")):
+        with _muse_queue_lock:
+            if _muse_queue is None:
+                try:
+                    _muse_queue = MuseVideoQueue(BASE_DIR, image_resolver=output_file_from_url)
+                except (MuseJobError, OSError, ValueError):
+                    logging.getLogger(__name__).exception("Could not resume Muse video queue")
+
+
+@app.on_event("shutdown")
+def close_muse_video_queue():
+    global _muse_queue
+    with _muse_queue_lock:
+        if _muse_queue is not None:
+            _muse_queue.close()
+            _muse_queue = None
+
+
+def muse_job_result(operation, *args):
+    try:
+        return {"ok": True, "job": operation(*args)}
+    except MuseJobError as exc:
+        content = {"ok": False, "message": str(exc)}
+        if exc.job_id:
+            content["job_id"] = exc.job_id
+        return JSONResponse(status_code=exc.status, content=content)
+
+
+_muse_routes = APIRouter(prefix="/api/muse-video")
+
+
+@_muse_routes.get("/status")
+def muse_video_status(queue=Depends(get_muse_queue)):
+    return queue.status()
+
+
+@_muse_routes.post("/bind-account")
+def muse_video_bind(body: MuseAccountBody, queue=Depends(get_muse_queue)):
+    try:
+        return queue.bind(body.account_id, body.account_label)
+    except MuseJobError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@_muse_routes.post("/jobs")
+def muse_video_create(body: MuseJobBody, queue=Depends(get_muse_queue)):
+    return muse_job_result(queue.create, body.model_dump())
+
+
+@_muse_routes.get("/jobs")
+def muse_video_list(canvas_id: str = None, node_id: str = None, queue=Depends(get_muse_queue)):
+    return {"ok": True, "jobs": queue.list(canvas_id, node_id)}
+
+
+@_muse_routes.get("/jobs/{job_id}")
+def muse_video_get(job_id: str, queue=Depends(get_muse_queue)):
+    return muse_job_result(queue.get, job_id)
+
+
+@_muse_routes.post("/jobs/{job_id}/cancel")
+def muse_video_cancel(job_id: str, queue=Depends(get_muse_queue)):
+    return muse_job_result(queue.cancel, job_id)
+
+
+@_muse_routes.post("/jobs/{job_id}/check")
+def muse_video_check(job_id: str, queue=Depends(get_muse_queue)):
+    return muse_job_result(queue.check, job_id)
+
+
+@_muse_routes.post("/jobs/{job_id}/redownload")
+def muse_video_redownload(job_id: str, queue=Depends(get_muse_queue)):
+    return muse_job_result(queue.redownload, job_id)
+
+
+@_muse_routes.post("/jobs/{job_id}/import")
+def muse_video_import(job_id: str, body: MuseImportBody, queue=Depends(get_muse_queue)):
+    return muse_job_result(queue.import_video, job_id, body.path)
+
+
+app.include_router(_muse_routes)
+
 
 def image_has_alpha(img: Image.Image) -> bool:
     if img.mode in ("RGBA", "LA"):
