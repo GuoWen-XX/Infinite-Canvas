@@ -754,9 +754,7 @@
                         <option value="original">原画幅</option>
                         ${['16:9','9:16','1:1','4:3','3:4','21:9'].map(value => `<option value="${value}">${value}</option>`).join('')}
                     </select></label>
-                    <label>时长 <select class="select-lite" data-muse-duration>
-                        <option value="5">5s</option><option value="10">10s</option>
-                    </select></label>
+                    <label>时长 <input type="number" min="1" max="10" step="1" class="select-lite w-16 text-center" data-muse-duration> 秒</label>
                 </div>
                 <details data-muse-preview><summary>查看最终发送指令</summary><pre class="whitespace-pre-wrap break-words"></pre><div>任务编号和上传文件名由服务端分配，提交后可在任务中查看实际指令。</div></details>
                 <div data-muse-submit></div>
@@ -779,9 +777,15 @@
             const aspect = wrap.querySelector('[data-muse-aspect]');
             const duration = wrap.querySelector('[data-muse-duration]');
             aspect.value = node.museAspect || 'original';
-            duration.value = node.museDuration || 5;
+            duration.value = Math.min(10, Math.max(1, Math.round(Number(node.museDuration) || 5)));
             aspect.onchange = () => { node.museAspect = aspect.value; syncPreview(); scheduleSave(); };
-            duration.onchange = () => { node.museDuration = Number(duration.value); syncPreview(); scheduleSave(); };
+            duration.onchange = () => {
+                const val = Math.min(10, Math.max(1, Math.round(Number(duration.value) || 5)));
+                duration.value = val;
+                node.museDuration = val;
+                syncPreview();
+                scheduleSave();
+            };
             const list = wrap.querySelector('[data-muse-images]');
             function drawReferences() {
                 const {images} = inputsFor(node);
