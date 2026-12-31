@@ -6,6 +6,7 @@ const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, '../static/canvas.html'), 'utf8');
 const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+scripts.forEach(([, script]) => new vm.Script(script));
 const museScript = scripts.find(([, script]) => script.includes("const endpoint = '/api/muse-video'"))[1];
 
 const completedJobs = [
@@ -13,7 +14,7 @@ const completedJobs = [
         {job_id:'orphan', node_id:'video', output_node_id:'gone', status:'completed', output_url:'/output/muse_video/orphan.mp4'}
 ];
 
-function mount({jobs = completedJobs, savedNodes, storage = new Map()} = {}) {
+function mount({jobs = completedJobs, savedNodes, storage = new Map(), status = {ok:true}, loginStatus = {ok:true, logged_in:true}} = {}) {
     const calls = [];
     const output = {id:'out', type:'output', images:[{url:'/output/newer.mp4'}]};
     function element() {
@@ -61,14 +62,24 @@ function mount({jobs = completedJobs, savedNodes, storage = new Map()} = {}) {
                 job.status = 'cancelled';
                 return {ok:true, json:async () => ({ok:true, job})};
             }
-            if (url.endsWith('/status')) return {ok:true, json:async () => ({ok:true})};
+            if (url.endsWith('/status')) return {ok:true, json:async () => status};
+            if (url.endsWith('/open-login')) {
+                assert.equal(options.method, 'POST');
+                assert.deepEqual(JSON.parse(options.body), {});
+                return {ok:true, json:async () => loginStatus};
+            }
             assert.equal(options.method, undefined);
             return {ok:true, json:async () => ({ok:true, jobs})};
         },
         setTimeout:() => 0, clearTimeout() {}
     };
-    vm.runInNewContext(museScript, context);
-    return {context, calls, output, notice};
+    vm.runInNewContext(museScript.replace(/\}\)\(\);\s*$/, 'this.accountUI = {checkAccount, renderAccount}; })();'), context);
+    const panel = element();
+    async function renderAccount() {
+        await context.accountUI.checkAccount();
+        context.accountUI.renderAccount(panel);
+    }
+    return {context, calls, output, notice, panel, renderAccount};
 }
 
 test('Muse is excluded from cascade and workflow plans while legacy video remains runnable', async () => {
@@ -130,4 +141,34 @@ test('Deleted outputs stay claimable after refresh until claimed or dismissed', 
     const dismissed = mount({storage, savedNodes:structuredClone(unclaimed.context.nodes)});
     await dismissed.context.openCanvas('canvas');
     assert.equal(dismissed.notice.hidden, true);
+});
+
+test('Logged-in Muse account shows no browser or login action', async () => {
+    const {panel, renderAccount} = mount({status:{ok:true, logged_in:true, account_label:'My Muse'}});
+    await renderAccount();
+    assert.match(panel.children[0].textContent, /已登录 · My Muse/);
+    assert.deepEqual(panel.children.filter(item => item.type === 'button').map(item => item.textContent), ['刷新账号状态']);
+});
+
+test('Logged-out Muse can open login once and clears login action on success', async () => {
+    const {panel, renderAccount, context, calls} = mount({status:{ok:true, logged_in:false, needs_login:true}});
+    await renderAccount();
+    assert.match(panel.children[0].textContent, /未登录 Muse/);
+    const button = panel.children.find(item => item.textContent === '打开 Muse 页面');
+    assert.ok(button);
+    const event = {stopPropagation() {}};
+    await Promise.all([button.onclick(event), button.onclick(event)]);
+    assert.deepEqual(calls, ['/api/muse-video/status', '/api/muse-video/open-login']);
+    context.accountUI.renderAccount(panel);
+    assert.match(panel.children[0].textContent, /已登录/);
+    assert.deepEqual(panel.children.filter(item => item.type === 'button').map(item => item.textContent), ['刷新账号状态']);
+});
+
+test('Browser startup error shows a distinct recovery action', async () => {
+    const message = '无法启动或连接 ego-lite 浏览器';
+    const {panel, renderAccount} = mount({status:{ok:false, error_code:'browser_unavailable', message}});
+    await renderAccount();
+    assert.equal(panel.children[0].textContent, message);
+    assert.ok(panel.children.some(item => item.textContent === '启动并打开 Muse'));
+    assert.ok(!panel.children.some(item => item.textContent === '打开 Muse 页面'));
 });

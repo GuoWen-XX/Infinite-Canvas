@@ -387,6 +387,8 @@
         let accountError = '';
         let checkingAccount = false;
         let binding = false;
+        let openingLogin = false;
+        const accountBusy = () => checkingAccount || binding || openingLogin;
 
         const notice = document.createElement('aside');
         notice.className = 'generator-body bg-white text-slate-900 rounded-xl shadow-xl';
@@ -394,12 +396,12 @@
         notice.hidden = true;
         document.body.appendChild(notice);
 
-        async function request(path, body) {
+        async function request(path, body, statusView = false) {
             const response = await fetch(endpoint + path, body === undefined ? {} : {
                 method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
             });
             const data = await response.json();
-            if (!response.ok || data.ok === false) {
+            if (!response.ok || (!statusView && data.ok === false)) {
                 const detail = data.detail || data.error || data.message;
                 throw new Error(typeof detail === 'string' ? detail : detail?.message || `请求失败 (${response.status})`);
             }
@@ -419,24 +421,36 @@
             return button;
         }
 
-        async function checkAccount() {
-            if (checkingAccount || binding) return;
-            checkingAccount = true;
+        function checkAccount() {
+            return updateAccount(false);
+        }
+
+        function openLogin() {
+            return updateAccount(true);
+        }
+
+        async function updateAccount(open) {
+            if (accountBusy()) return;
+            checkingAccount = !open;
+            openingLogin = open;
             updatePanels();
             try {
-                account = await request('/status');
+                account = open
+                    ? await request('/open-login', {}, true)
+                    : await request('/status', undefined, true);
                 accountError = '';
             } catch (error) {
                 account = null;
                 accountError = error.message;
             } finally {
                 checkingAccount = false;
+                openingLogin = false;
                 updatePanels();
             }
         }
 
         async function bindAccount() {
-            if (binding || !account?.logged_in || !account.account_id || account.account_bound) return;
+            if (accountBusy() || !account?.ok || !account.logged_in || !account.account_id || account.account_bound) return;
             if (!confirm(`确认绑定当前 Muse 账号${account.account_label ? '「' + account.account_label + '」' : '？请先在 Muse 网页核对账号。'}`)) return;
             binding = true;
             updatePanels();
@@ -450,10 +464,25 @@
 
         function renderAccount(panel) {
             const message = document.createElement('div');
-            message.textContent = accountError || (account
-                ? `${account.logged_in ? '已登录 · ' + (account.account_label || '请在 Muse 网页核对当前账号') : '请先登录 Muse 网页'} · ${account.quota_display || '额度未知'}${account.account_bound ? ' · 已绑定' : ''}`
-                : '正在检查 Muse 登录状态 · 额度未知');
+            const quota = account?.quota_display || '额度未知';
+            let loginAction;
+            if (account && !account.ok) {
+                message.textContent = account.message || '无法启动或连接 ego-lite 浏览器';
+                loginAction = '启动并打开 Muse';
+            } else if (accountError) {
+                message.textContent = accountError;
+                loginAction = '启动并打开 Muse';
+            } else if (account?.ok && !account.logged_in) {
+                message.textContent = '未登录 Muse · 请在已打开的 Muse 页面完成登录 · ' + quota;
+                loginAction = '打开 Muse 页面';
+            } else if (account?.ok && account.logged_in) {
+                message.textContent = '已登录 · ' + (account.account_label || '账号名称未知') + ' · ' + quota
+                    + (account.account_bound ? ' · 已绑定' : '');
+            } else {
+                message.textContent = '正在检查 Muse 登录状态 · ' + quota;
+            }
             panel.replaceChildren(message);
+            if (loginAction) panel.append(action(loginAction, openLogin, accountBusy()));
             if (account?.account_paused || state?.jobs.some(job => job.status === 'needs_verification')) {
                 const warning = document.createElement('div');
                 warning.setAttribute('role', 'alert');
@@ -461,10 +490,10 @@
                 warning.textContent = 'Muse 账号已暂停发送。' + (account?.pause_reason === 'submission_unverified' ? '请继续检查提交待核对的任务。' : account?.pause_reason || '如有提交待核对的任务，请先继续检查。');
                 panel.append(warning);
             }
-            if (account?.logged_in && !account.account_bound && account.account_id) {
-                panel.append(action('确认绑定账号', bindAccount, checkingAccount || binding));
+            if (account?.ok && account.logged_in && !account.account_bound && account.account_id) {
+                panel.append(action('确认绑定账号', bindAccount, accountBusy()));
             }
-            panel.append(action('刷新账号状态', checkAccount, checkingAccount || binding));
+            panel.append(action('刷新账号状态', checkAccount, accountBusy()));
         }
 
         function outputUrl(job) {
@@ -684,7 +713,7 @@
             const current = state;
             if (!isMuse(byId(node.id)) || current?.id !== canvas?.id || !current?.ready
                 || busy.has(node.id) || current.jobs.some(job => job.node_id === node.id && unresolved(job))
-                || !account?.logged_in || !account.account_bound || account.account_paused || checkingAccount || binding
+                || !account?.logged_in || !account.account_bound || account.account_paused || accountBusy()
                 || current.jobs.some(job => job.status === 'needs_verification')) return;
             const {description, payload} = submission(node);
             if (!description) throw new Error('请先连接提示词节点。');
@@ -719,7 +748,7 @@
                 const button = action(
                     active ? '查看任务' : busy.has(node.id) ? '正在提交…' : '用 Muse 额度生成 1 条',
                     () => { if (active) tasks.open = true; else return submit(node); },
-                    !active && (!current?.ready || busy.has(node.id) || checkingAccount || binding
+                    !active && (!current?.ready || busy.has(node.id) || accountBusy()
                         || !account?.logged_in || !account.account_bound || account.account_paused
                         || current.jobs.some(job => job.status === 'needs_verification'))
                 );
