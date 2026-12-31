@@ -8003,6 +8003,10 @@ _muse_queue = None
 _muse_queue_lock = Lock()
 
 
+def muse_media_roots():
+    return OUTPUT_INPUT_DIR, OUTPUT_OUTPUT_DIR, LOCAL_UPLOAD_DIR
+
+
 def get_muse_queue(request: Request):
     global _muse_queue
     if request.client is None or request.client.host not in {"127.0.0.1", "::1", "testclient"}:
@@ -8010,7 +8014,8 @@ def get_muse_queue(request: Request):
     with _muse_queue_lock:
         if _muse_queue is None:
             try:
-                _muse_queue = MuseVideoQueue(BASE_DIR, image_resolver=output_file_from_url)
+                _muse_queue = MuseVideoQueue(
+                    BASE_DIR, image_resolver=output_file_from_url, media_roots=muse_media_roots)
             except MuseJobError as exc:
                 raise HTTPException(exc.status, str(exc)) from exc
         return _muse_queue
@@ -8023,7 +8028,8 @@ def resume_muse_video_queue():
         with _muse_queue_lock:
             if _muse_queue is None:
                 try:
-                    _muse_queue = MuseVideoQueue(BASE_DIR, image_resolver=output_file_from_url)
+                    _muse_queue = MuseVideoQueue(
+                        BASE_DIR, image_resolver=output_file_from_url, media_roots=muse_media_roots)
                 except (MuseJobError, OSError, ValueError):
                     logging.getLogger(__name__).exception("Could not resume Muse video queue")
 

@@ -18,6 +18,8 @@ from muse_bridge_runner import MuseBridge
 
 ACTIVE = {"preparing", "uploading", "submitting", "sent", "waiting_reply", "generating", "downloading"}
 PENDING = ACTIVE | {"queued", "needs_action", "needs_verification"}
+POLLING = {"sent", "waiting_reply", "generating"}
+THREAD_URL = re.compile(r"https://muse[.]ai/thread/(?!new$)[A-Za-z0-9_-]+")
 
 
 class MuseJobError(ValueError):
@@ -54,7 +56,8 @@ def video_metadata(path):
 
 
 class MuseVideoQueue:
-    def __init__(self, root, bridge=None, *, image_resolver=None, autostart=True, poll_interval=5):
+    def __init__(self, root, bridge=None, *, image_resolver=None, media_roots=None,
+                 autostart=True, poll_interval=5):
         self.root = Path(root).resolve()
         self.data = self.root / "data"
         self.data.mkdir(parents=True, exist_ok=True)
@@ -63,6 +66,7 @@ class MuseVideoQueue:
         self.output.mkdir(parents=True, exist_ok=True)
         self.bridge = bridge or MuseBridge(self.data)
         self.image_resolver = image_resolver
+        self.media_roots = media_roots or (lambda: ())
         self.lock = threading.RLock()
         self.operation = threading.Lock()
         self.wake = threading.Event()
@@ -145,6 +149,7 @@ class MuseVideoQueue:
             "account_id": account_id, "account_label": live.get("account_label"),
             "account_bound": bool(bound and account_id == bound["account_id"]),
             "quota_display": live.get("quota_display"),
+            "quota_unknown": live.get("quota_unknown", not live.get("quota_display")),
             "account_paused": bool(self.state["pause_reason"]),
             "pause_reason": self.state["pause_reason"],
             "account_unverified": live.get("account_unverified", False),
@@ -247,23 +252,45 @@ class MuseVideoQueue:
             url.scheme in {"http", "https"} and url.hostname in {"localhost", "127.0.0.1", "::1"}
             and url.path.startswith(("/assets/", "/output/", "/api/storage-files/")))
         if local_url:
-            path = self.image_resolver(url.path) if self.image_resolver else self.root / unquote(url.path).lstrip("/")
+            decoded = unquote(url.path).replace("\\", "/")
+            if ".." in decoded.split("/"):
+                raise MuseJobError("素材 URL 不允许使用上级目录")
+            path = self.image_resolver(url.path) if self.image_resolver else self.root / decoded.lstrip("/")
             if not path:
                 raise MuseJobError("找不到画布参考图")
-            return Path(path)
+            return self._media_path(Path(path))
         if url.scheme in {"http", "https", "data", "file", "blob"}:
             raise MuseJobError("请先将参考图保存到本地画布")
         path = Path(value)
         if not path.is_absolute():
             raise MuseJobError("参考图需要画布素材 URL 或绝对路径")
-        return path
+        return self._media_path(path)
+
+    def _media_path(self, path):
+        if not path.is_absolute() or ".." in path.parts or any(":" in part for part in path.parts[1:]):
+            raise MuseJobError("媒体路径必须位于已授权的素材目录")
+        try:
+            resolved = path.resolve(strict=True)
+            workspace_roots = (self.root / "assets", self.root / "output", self.data / "muse_video_uploads")
+            roots = [root.resolve() for root in workspace_roots]
+            roots = [root for root in roots if root.is_relative_to(self.root)]
+            for configured in map(Path, self.media_roots()):
+                if configured.is_absolute():
+                    target = configured.resolve()
+                    if not configured.is_relative_to(self.root) or target.is_relative_to(self.root):
+                        roots.append(target)
+            if resolved.is_file() and any(resolved.is_relative_to(root) for root in roots):
+                return resolved
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise MuseJobError("无法读取授权目录中的媒体文件") from exc
+        raise MuseJobError("媒体路径必须位于已授权的素材目录")
 
     @staticmethod
     def _prompt(job):
         images = "\n".join(f'{i["name"]} — {i["role"]}' for i in job["images"]) or "无"
         return (
             f'Infinite-Canvas 任务 ID：{job["job_id"]}\n'
-            '请将此旁聊命名为「IC 视频生成」。只生成一条视频并返回一个可下载 MP4。'
+            '只生成一条视频并返回一个可下载 MP4。'
             '如需确认、额度不足或不支持参数，请说明并停止。请勿购买额度、换账号或使用付费 API。\n'
             f'画面比例：{job["aspect_ratio"]}\n时长：{job["duration_sec"]} 秒\n'
             f'参考图（按上传顺序）：\n{images}\n用户提示词原文：\n{job["prompt"]}'
@@ -305,7 +332,7 @@ class MuseVideoQueue:
                 current = next((j for j in jobs if j["remote_pending"]), None)
                 if current:
                     status = current["status"]
-                    if status not in {"sent", "waiting_reply", "generating", "downloading"}:
+                    if status not in POLLING | {"downloading"}:
                         return False
                 else:
                     if any(j["status"] == "needs_action" for j in jobs):
@@ -320,7 +347,7 @@ class MuseVideoQueue:
             elif status == "downloading":
                 self._download(current)
             else:
-                self._poll(current)
+                self._poll(current, automatic=True)
             return True
 
     def _submit(self, job):
@@ -340,22 +367,25 @@ class MuseVideoQueue:
         with self.lock:
             if job["status"] != "uploading" or self.closing.is_set():
                 return
-            if not (prepared.get("ok") and prepared.get("draft_url")):
-                self._update(job, "needs_action", prepared.get("message", "Muse ??????"))
+            conversation = prepared.get("conversation")
+            if not (prepared.get("ok") and isinstance(conversation, str)
+                    and THREAD_URL.fullmatch(conversation)
+                    and request["conversation"] in (None, conversation)):
+                self._update(job, "needs_action", prepared.get("message", "Muse 需要已保存的专用旁聊"))
                 return
-            fields = {"conversation": prepared["conversation"]} if prepared.get("conversation") else {}
-            self._update(job, "submitting", remote_pending=True, submitted_at=now(), **fields)
-            request = dict(deepcopy(job), draft_url=prepared["draft_url"])
+            self._update(job, "submitting", remote_pending=True, submitted_at=now(), conversation=conversation)
+            request = deepcopy(job)
         reply = self._call("submit", job=request)
         with self.lock:
-            fields = {k: reply[k] for k in ("conversation", "message_id") if reply.get(k)}
+            confirmed = reply.get("ok") and reply.get("conversation") == conversation and reply.get("message_id")
+            fields = {"message_id": reply["message_id"]} if confirmed else {}
             if job["status"] != "submitting":
                 if fields:
                     job.update(fields)
                     self._save()
                 return
-            if reply.get("ok") and reply.get("conversation") and reply.get("message_id"):
-                self.state["account"]["conversation"] = fields["conversation"]
+            if confirmed:
+                self.state["account"]["conversation"] = conversation
                 self._update(job, "sent", **fields)
             elif reply.get("definitely_not_sent"):
                 self._update(job, "needs_action", reply.get("message", "Muse 需要人工处理"),
@@ -363,13 +393,16 @@ class MuseVideoQueue:
             else:
                 self._uncertain(job, reply.get("message", "发送结果未知，请核对原会话"), **fields)
 
-    def _poll(self, job):
+    def _poll(self, job, *, automatic=False):
         with self.lock:
             start = job["status"]
+            if automatic and (start not in POLLING or not job["remote_pending"] or self.state["pause_reason"]):
+                return
+            revision = job["updated_at"]
             request = deepcopy(job)
         result = self._call("poll", job=request)
         with self.lock:
-            if job["status"] != start:
+            if job["status"] != start or job["updated_at"] != revision:
                 return
             if not result.get("ok"):
                 if start == "needs_verification":
@@ -377,9 +410,13 @@ class MuseVideoQueue:
                 else:
                     self._update(job, "needs_action", result.get("message", "Muse 需要人工处理"))
                 return
-            if not (result.get("conversation") and result.get("message_id")):
+            conversation = result.get("conversation")
+            message_id = result.get("message_id")
+            if not (isinstance(conversation, str) and THREAD_URL.fullmatch(conversation) and message_id
+                    and job.get("conversation") in (None, conversation)
+                    and job.get("message_id") in (None, message_id)):
                 return
-            fields = {k: result[k] for k in ("conversation", "message_id")}
+            fields = {"conversation": conversation, "message_id": message_id}
             status = result.get("status", "waiting_reply")
             if status not in {"waiting_reply", "generating", "downloading", "failed", "needs_action"}:
                 return
@@ -389,8 +426,11 @@ class MuseVideoQueue:
                 fields["attachment"] = result["attachment"]
             if start == "needs_verification":
                 self.state["pause_reason"] = None
-            self.state["account"]["conversation"] = fields["conversation"]
-            self._update(job, status, result.get("message", ""), remote_pending=status != "failed", **fields)
+            self.state["account"]["conversation"] = conversation
+            if job.get("output_url") and status in {"downloading", "failed"}:
+                self._update(job, "completed", remote_pending=False, **fields)
+            else:
+                self._update(job, status, result.get("message", ""), remote_pending=status != "failed", **fields)
 
     def check(self, job_id):
         with self.operation:
@@ -405,9 +445,13 @@ class MuseVideoQueue:
             return self.get(job_id)
 
     def _download(self, job):
+        with self.lock:
+            if job["status"] != "downloading":
+                return
+            request = deepcopy(job)
         candidate = self.output / f'.{job["job_id"]}.part.mp4'
         try:
-            result = self._call("download", job=deepcopy(job), destination=str(candidate))
+            result = self._call("download", job=request, destination=str(candidate))
             if not result.get("ok"):
                 raise MuseJobError(result.get("message", "附件下载失败"))
             metadata = video_metadata(candidate)
@@ -425,7 +469,7 @@ class MuseVideoQueue:
         with self.operation:
             with self.lock:
                 job = self._job(job_id)
-                if not job.get("attachment") or job["status"] == "completed":
+                if not job.get("attachment") or job["status"] in {"completed", "needs_verification"}:
                     raise MuseJobError("没有可重试下载的附件", 409)
                 self._update(job, "downloading", remote_pending=True)
             self._download(job)
@@ -436,6 +480,7 @@ class MuseVideoQueue:
         source = Path(value)
         if not source.is_absolute() or source.suffix.lower() != ".mp4":
             raise MuseJobError("请提供本地 MP4 文件的绝对路径")
+        source = self._media_path(source)
         with self.operation:
             with self.lock:
                 job = self._job(job_id)
@@ -450,7 +495,7 @@ class MuseVideoQueue:
                 with self.lock:
                     if job["status"] == "cancelled":
                         raise MuseJobError("任务已取消", 409)
-                    self._complete(job, candidate, metadata)
+                    self._complete(job, candidate, metadata, manual=True)
                     self.wake.set()
                     return self._view(job)
             except OSError as exc:
@@ -458,10 +503,11 @@ class MuseVideoQueue:
             finally:
                 candidate.unlink(missing_ok=True)
 
-    def _complete(self, job, candidate, metadata):
+    def _complete(self, job, candidate, metadata, *, manual=False):
         filename = f'{job["job_id"]}.mp4'
         candidate.replace(self.output / filename)
-        if job["status"] == "needs_verification":
-            self.state["pause_reason"] = None
-        self._update(job, "completed", output_url=f"/output/muse_video/{filename}",
-                     video_metadata=metadata, remote_pending=False)
+        fields = {"output_url": f"/output/muse_video/{filename}", "video_metadata": metadata}
+        if manual and job["remote_pending"]:
+            self._update(job, job["status"], "已导入 MP4，仍需核对原 Muse 请求", **fields)
+        else:
+            self._update(job, "completed", remote_pending=False, **fields)

@@ -5,6 +5,9 @@ import {pathToFileURL} from 'node:url';
 const SITE = 'https://muse.ai';
 const CHAT = 'IC 视频生成';
 const SPACE = 'IC Video Generation';
+const STOP = 'button[aria-label="\u505c\u6b62"]';
+const REMOVE_ATTACHMENT = 'button[aria-label*="\u79fb\u9664"], button[aria-label*="\u5220\u9664"], button[aria-label*="Remove"]';
+const jobMarker = job => `Infinite-Canvas \u4efb\u52a1 ID\uff1a${job.job_id}`;
 const COMPOSER = 'textarea[placeholder="消息"]';
 const SETTINGS = 'button[aria-label="设置"]';
 const THREAD_ROWS = 'nav[aria-label="旁聊"] [data-testid="hatch-thread-row"]';
@@ -25,6 +28,16 @@ async function browserPage() {
   return {task, page};
 }
 
+export function parseQuota(snapshot) {
+  const readings = Array.from(snapshot.matchAll(
+    /progressindicator "([^"]+)" \[value=(\d+(?:\.\d+)?), min=0, max=100\]/g));
+  return {
+    quota_display: readings.map(([, label, value]) => `${label} \u5df2\u7528 ${value}%`).join(' \u00b7 ') || null,
+    quota_unknown: readings.length === 0,
+    quota_exhausted: readings.length > 0 && readings.every(([, , value]) => Number(value) === 100),
+  };
+}
+
 async function account(task, page) {
   try {
     await page.waitForSelector(SETTINGS, {timeout: 8000});
@@ -35,7 +48,7 @@ async function account(task, page) {
     }
     await page.waitForSelector('role:button[name="退出"]', {timeout: 5000});
   } catch {
-    return {ok: true, logged_in: false};
+    return {ok: true, logged_in: false, quota_display: null, quota_unknown: true};
   }
 
   let center;
@@ -56,24 +69,21 @@ async function account(task, page) {
           .find(s => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) || null;
       });
       const settings = await page.snapshot();
-      const quota = settings.split("\n").map(line => line.match(
-        /progressindicator "([^"]+)" \[value=(\d+), min=0, max=100\]/))
-        .filter(Boolean);
-      quotaDisplay = quota.map(([, label, value]) => `${label} ?? ${value}%`).join(' ? ') || null;
+      const quota = parseQuota(settings);
+      quotaDisplay = quota.quota_display;
       if (label) {
         const masked = label.replace(/^(.).*(@.+)$/, '$1***$2');
         return {
           ok: true, logged_in: true, account_label: masked,
           account_id: createHash('sha256').update(label.toLowerCase()).digest('hex'),
-          quota_display: quota.map(item => item.text.trim()).filter(Boolean).join(' · ') || null,
-          quota_exhausted: quota.length > 0 && quota.every(([, , value]) => Number(value) === 100),
+          ...quota,
         };
       }
     }
-    return {ok: true, logged_in: true, account_unverified: true, quota_display: quotaDisplay,
+    return {ok: true, logged_in: true, account_unverified: true, quota_display: quotaDisplay, quota_unknown: quotaDisplay === null,
       message: stage};
   } catch {
-    return {ok: true, logged_in: true, account_unverified: true, quota_display: quotaDisplay,
+    return {ok: true, logged_in: true, account_unverified: true, quota_display: quotaDisplay, quota_unknown: quotaDisplay === null,
       message: stage};
   } finally {
     if (center) await center.close().catch(() => {});
@@ -92,13 +102,15 @@ async function openNamedThread(page) {
   if (index === -2) throw new Error('找到多个同名旁聊，请先人工核对');
   if (index < 0) return false;
   await page.click(`${THREAD_ROWS} >> nth=${index}`);
-  await page.waitForFunction(() => /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname),
-    undefined, {timeout: 10000});
+  await page.waitForFunction(({rows, name}) => /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname)
+    && document.querySelector(`${rows}[aria-current="page"] span[title]`)?.getAttribute('title') === name,
+  {rows: THREAD_ROWS, name: CHAT}, {timeout: 10000});
   return true;
 }
 
-async function messages(page, job) {
-  return page.evaluate(({marker, messageId}) => {
+async function messages(page, job, conversation) {
+  return page.evaluate(({marker, messageId, stop, path}) => {
+    if (location.pathname !== path) return null;
     const rows = [...document.querySelectorAll('[role=log] > [data-message-id]')];
     const matches = rows.filter(row => row.dataset.messageRole === 'user'
       && row.innerText.split('\n').some(line => line.trim() === marker)
@@ -137,30 +149,32 @@ async function messages(page, job) {
     return {
       message_id: sent.dataset.messageId, attachments,
       text: replies.map(r => r.innerText).join('\n'),
-      streaming: Boolean(document.querySelector('button[aria-label="停止"]')),
+      streaming: Boolean(document.querySelector(stop)),
     };
-  }, {marker: `Infinite-Canvas 任务 ID：${job.job_id}`, messageId: job.message_id});
+  }, {marker: jobMarker(job), messageId: job.message_id, stop: STOP, path: new URL(conversation).pathname});
 }
 
 async function prepare(page, job) {
   try {
     if (job.conversation) {
       const url = threadUrl(job.conversation);
-      if (!url) throw new Error('?????????');
-      if (await page.url() !== url) await page.goto(url);
+      if (!url) return failure('已保存的 Muse 旁聊地址无效');
+      if (threadUrl(await page.url()) !== url) await page.goto(url);
     } else if (!(await openNamedThread(page))) {
-      await page.click('button[aria-label="???"]');
-      await page.waitForURL(`${SITE}/thread/new`, {timeout: 10000});
+      return failure('请先在 Muse 准备已保存的「' + CHAT + '」旁聊，再提交任务');
+    }
+    const conversation = threadUrl(await page.url());
+    if (!conversation || (job.conversation && conversation !== job.conversation)) {
+      return failure('无法打开已保存的 Muse 旁聊');
     }
     await page.waitForSelector(COMPOSER, {timeout: 10000});
-    const busy = await page.evaluate(selector => {
+    const busy = await page.evaluate(({selector, stop, remove}) => {
       const composer = document.querySelector(selector);
       const root = composer?.closest('[data-hatch-composer-root]');
-      return !root || Boolean(document.querySelector('button[aria-label="??"]')) || Boolean(composer.value)
-        || Boolean(root.querySelector('button[aria-label*="??"], button[aria-label*="??"], button[aria-label*="Remove"]'))
-        || Boolean(root.querySelector('input[type=file]')?.files.length);
-    }, COMPOSER);
-    if (busy || await messages(page, job)) return failure('??????????????');
+      return !root || Boolean(document.querySelector(stop)) || Boolean(composer.value)
+        || Boolean(root.querySelector(remove)) || Boolean(root.querySelector('input[type=file]')?.files.length);
+    }, {selector: COMPOSER, stop: STOP, remove: REMOVE_ATTACHMENT});
+    if (busy || await messages(page, job, conversation)) return failure('Muse 旁聊正忙或已有草稿');
     if (job.images.length) {
       const paths = job.images.map(image => image.path);
       await page.setInputFiles('[data-hatch-composer-root] input[type=file]', paths);
@@ -172,67 +186,52 @@ async function prepare(page, job) {
       }, job.images.map(image => image.name), {timeout: 25000});
     }
     await page.fill(COMPOSER, job.structured_prompt);
-    return {ok: true, draft_url: await page.url(), conversation: threadUrl(await page.url())};
+    return {ok: true, conversation};
   } catch {
-    return failure('???????????');
+    return failure('无法准备 Muse 旁聊或参考图');
   }
 }
 
-async function renameThread(page) {
-  const row = `${THREAD_ROWS}[aria-current="page"]`;
-  const rename = '[data-testid="hatch-thread-rename-input"]';
-  const needRename = await page.evaluate(({selector, title}) => {
-    const selected = document.querySelector(selector);
-    const existing = selected?.querySelector('span[title]')?.getAttribute('title');
-    if (!existing || existing === title) return false;
-    const button = selected.querySelector('button[aria-label="??????"]');
-    button?.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
-    return Boolean(button);
-  }, {selector: row, title: CHAT});
-  if (!needRename) return;
-  await page.click('role:menuitem[name="???"]');
-  await page.fill(rename, CHAT);
-  await page.click('button[aria-label="??????????"]');
-}
-
-async function submit(page, job) {
-  const prepared = await page.evaluate(({composer, prompt, url}) =>
-    location.href === url && document.querySelector(composer)?.value === prompt
-    && !document.querySelector('button[aria-label="??"]'),
-  {composer: COMPOSER, prompt: job.structured_prompt, url: job.draft_url});
-  if (!prepared || await messages(page, job)) {
-    // A rejected guard may also mean the exact task marker is already visible.
-    // In that case retain the verification lock and let poll reconcile it.
-    const existing = await messages(page, job);
-    return {...failure('??????????????????'),
-      definitely_not_sent: !existing, conversation: threadUrl(await page.url())};
+export async function submit(page, job) {
+  const expected = job.conversation && threadUrl(job.conversation);
+  if (!expected || threadUrl(await page.url()) !== expected) {
+    return {...failure('已准备的 Muse 旁聊发生变化'), definitely_not_sent: true};
+  }
+  const prepared = await page.evaluate(({composer, prompt, stop}) =>
+    document.querySelector(composer)?.value === prompt && !document.querySelector(stop),
+  {composer: COMPOSER, prompt: job.structured_prompt, stop: STOP});
+  const existing = await messages(page, job, expected);
+  if (!prepared || existing) {
+    return {...failure('草稿已变化或原旁聊已有此任务'),
+      definitely_not_sent: !existing};
   }
   await page.press(COMPOSER, 'Enter');
-  await page.waitForFunction(marker => [...document.querySelectorAll('[role=log] > [data-message-id]')]
-    .some(row => row.dataset.messageRole === 'user' && row.innerText.split('\n').some(line => line.trim() === marker))
-    && /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname),
-  `Infinite-Canvas ?? ID?${job.job_id}`, {timeout: 35000});
-  const sent = await messages(page, job);
-  const conversation = threadUrl(await page.url());
-  if (sent && conversation) {
-    await renameThread(page).catch(() => {});
-    return {ok: true, conversation, message_id: sent.message_id};
+  await page.waitForFunction(({marker, expectedPath}) =>
+    location.pathname === expectedPath && [...document.querySelectorAll('[role=log] > [data-message-id]')]
+      .some(row => row.dataset.messageRole === 'user'
+        && row.innerText.split('\n').some(line => line.trim() === marker)),
+  {marker: jobMarker(job), expectedPath: new URL(expected).pathname}, {timeout: 35000});
+  const sent = await messages(page, job, expected);
+  if (sent && threadUrl(await page.url()) === expected) {
+    return {ok: true, conversation: expected, message_id: sent.message_id};
   }
-  return failure('????????');
+  return failure('无法核对 Muse 的发送结果');
 }
 
-async function findSent(page, job) {
-  const expected = job.conversation ? threadUrl(job.conversation) : null;
-  if (expected && await page.url() !== expected) await page.goto(expected);
-  if (!expected && !threadUrl(await page.url())) await openNamedThread(page);
-  await page.waitForSelector('[role="log"]', {timeout: 10000}).catch(() => {});
-  let sent = await messages(page, job);
-  if (!sent && !expected && await openNamedThread(page)) {
-    await page.waitForSelector('[role="log"]', {timeout: 10000}).catch(() => {});
-    sent = await messages(page, job);
+export async function findSent(page, job) {
+  const expected = job.conversation && threadUrl(job.conversation);
+  if (job.conversation && !expected) return null;
+  if (expected) {
+    if (threadUrl(await page.url()) !== expected) await page.goto(expected);
+  } else if (!(await openNamedThread(page))) {
+    // Older queue files may lack an address. Only search the unique dedicated side chat.
+    return null;
   }
+  await page.waitForSelector('[role="log"]', {timeout: 10000}).catch(() => {});
   const conversation = threadUrl(await page.url());
-  return sent && conversation ? {...sent, conversation} : null;
+  if (!conversation || (expected && conversation !== expected)) return null;
+  const sent = await messages(page, job, conversation);
+  return sent ? {...sent, conversation} : null;
 }
 
 async function real(request) {
@@ -295,7 +294,7 @@ async function mock({action, job, destination}) {
   }
   const sent = {ok: true, conversation: job.conversation || `${SITE}/thread/mock-video`,
     message_id: `mock-${job.job_id}`};
-  if (action === 'prepare') return {ok: true, draft_url: `${SITE}/thread/new`};
+  if (action === 'prepare') return {ok: true, conversation: sent.conversation};
   if (action === 'submit') return sent;
   if (action === 'poll') return {...sent, status: 'downloading', attachment: {name: 'mock.mp4'}};
   if (action === 'download') {

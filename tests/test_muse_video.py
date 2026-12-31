@@ -93,7 +93,8 @@ def test_current_verified_account_required(environment):
 def test_ordered_uploads_duplicate_and_filtered_list(environment, tmp_path):
     _, _, client = environment
     bind(client)
-    img = tmp_path / "庭院.png"
+    img = tmp_path / "assets" / "庭院.png"
+    img.parent.mkdir(exist_ok=True)
     img.write_bytes(b"test png fixture")
     refs = [{"path_or_url": str(img), "name": name, "role": role}
             for name, role in [("庭院.png", "last_frame"), ("石径.png", "first_frame")]]
@@ -164,6 +165,8 @@ def test_disconnect_pauses_and_check_does_not_resubmit(environment):
     def timeout(job):
         state = json.loads(queue.store.read_text(encoding="utf-8"))
         assert state["jobs"][job["job_id"]]["status"] == "submitting"
+        assert state["jobs"][job["job_id"]]["conversation"] == "https://muse.ai/thread/mock-video"
+        assert job["conversation"] == state["jobs"][job["job_id"]]["conversation"]
         raise subprocess.TimeoutExpired("mock", 1)
 
     bridge.override["submit"] = timeout
@@ -190,7 +193,8 @@ def test_persistence_and_interrupted_submission_recovery(tmp_path):
         second = queue.create(payload("second"))["job_id"]
         # Simulate abrupt process death immediately after the write-ahead guard.
         with queue.lock:
-            queue._update(queue._job(job_id), "submitting", remote_pending=True)
+            queue._update(queue._job(job_id), "submitting", remote_pending=True,
+                          conversation="https://muse.ai/thread/mock-video")
         with pytest.raises(MuseJobError, match="已持有"):
             MuseVideoQueue(tmp_path, bridge, autostart=False)
     finally:
@@ -202,6 +206,12 @@ def test_persistence_and_interrupted_submission_recovery(tmp_path):
         assert reopened.status()["account_paused"]
         assert not reopened.step()
         assert {action for action, _ in bridge.calls} == {"status"}
+        def confirm_saved_thread(job):
+            assert job["conversation"] == "https://muse.ai/thread/mock-video"
+            return bridge.mock("poll", job=job)
+
+        bridge.override["poll"] = confirm_saved_thread
+        assert reopened.check(job_id)["status"] == "downloading"
     finally:
         reopened.close()
 
@@ -220,7 +230,7 @@ def test_redownload_and_import_validate_local_video(environment, tmp_path):
     assert result["status"] == "completed"
 
     manual = new_job(client, "manual")
-    invalid = tmp_path / "invalid.mp4"
+    invalid = tmp_path / "output" / "invalid.mp4"
     invalid.write_bytes(b"bad")
     response = client.post(f'{PREFIX}/jobs/{manual["id"]}/import', json={"path": str(invalid)})
     assert response.status_code == 400
@@ -300,3 +310,132 @@ def test_background_worker_wakes_and_completes(tmp_path):
         assert queue.get(job["id"])["status"] == "completed"
     finally:
         queue.close()
+
+
+def test_unsaved_thread_does_not_enter_submitting(environment):
+    queue, bridge, client = environment
+    bind(client)
+    job = new_job(client)
+    bridge.override["prepare"] = lambda **_: {"ok": True, "conversation": "https://muse.ai/thread/new"}
+    queue.step()
+    assert queue.get(job["id"])["status"] == "needs_action"
+    assert ("submit", job["id"]) not in bridge.calls
+
+
+@pytest.mark.parametrize("during_poll", [False, True])
+def test_automatic_poll_cannot_overwrite_stop(environment, monkeypatch, during_poll):
+    queue, bridge, client = environment
+    bind(client)
+    job = new_job(client)
+    queue.step()
+    if during_poll:
+        def stop_during_poll(job):
+            act(client, job, "cancel")
+            return bridge.mock("poll", job=job)
+
+        bridge.override["poll"] = stop_during_poll
+    else:
+        original = queue._poll
+
+        def stop_before_poll(current, **kwargs):
+            act(client, current, "cancel")
+            original(current, **kwargs)
+
+        monkeypatch.setattr(queue, "_poll", stop_before_poll)
+    queue.step()
+    assert queue.get(job["id"])["status"] == "stopped"
+    assert queue.get(job["id"])["remote_pending"]
+    assert (("poll", job["id"]) in bridge.calls) is during_poll
+
+
+def test_manual_import_does_not_release_unverified_remote_hold(environment, tmp_path):
+    queue, bridge, client = environment
+    bind(client)
+    job = new_job(client)
+    following = new_job(client, "following")
+    bridge.override["submit"] = lambda **_: {"ok": False}
+    queue.step()
+    local = tmp_path / "output" / "recording.mp4"
+    bridge.mock("download", job=job, destination=str(local))
+    imported = act(client, job, "import", {"path": str(local)})
+    assert imported["status"] == "needs_verification"
+    assert imported["remote_pending"] and imported["output_url"]
+    assert client.get(PREFIX + "/status").json()["account_paused"]
+    assert not queue.step()
+    assert queue.get(following["id"])["status"] == "queued"
+    bridge.override["poll"] = lambda **_: {"ok": True, "conversation": "https://muse.ai/thread/other",
+                                          "message_id": "wrong-thread"}
+    assert act(client, job, "check")["status"] == "needs_verification"
+    assert client.get(PREFIX + "/status").json()["account_paused"]
+    del bridge.override["poll"]
+    assert act(client, job, "check")["status"] == "completed"
+    assert not client.get(PREFIX + "/status").json()["account_paused"]
+
+
+def test_media_paths_require_authorized_resolved_roots(environment, tmp_path):
+    queue, bridge, client = environment
+    bind(client)
+    outside = tmp_path / "private"
+    outside.mkdir()
+    secret_image = outside / "private.png"
+    secret_image.write_bytes(b"private image")
+    for path in (str(secret_image), "/assets/%2e%2e/private/private.png"):
+        refs = [{"path_or_url": path, "role": "reference", "name": "test.png"}]
+        assert client.post(PREFIX + "/jobs", json=payload(images=refs)).status_code == 400
+    job = new_job(client)
+    secret_video = outside / "private.mp4"
+    bridge.mock("download", job=job, destination=str(secret_video))
+    endpoint = f'{PREFIX}/jobs/{job["id"]}/import'
+    assert client.post(endpoint, json={"path": str(secret_video)}).status_code == 400
+    link = tmp_path / "output" / "alias.mp4"
+    try:
+        link.symlink_to(secret_video)
+    except OSError:
+        # Windows hosts without symlink privileges still cover traversal and scoping.
+        pass
+    else:
+        assert client.post(endpoint, json={"path": str(link)}).status_code == 400
+    queue.media_roots = lambda: (outside,)
+    assert act(client, job, "import", {"path": str(secret_video)})["status"] == "completed"
+    assert new_job(client, "configured", images=[
+        {"path_or_url": str(secret_image), "role": "reference", "name": "test.png"}])["images"]
+
+
+def test_bridge_quota_unicode_and_thread_recovery_without_browser():
+    bridge_url = (Path(__file__).resolve().parents[1] / "tools/muse_bridge.mjs").as_uri()
+    script = r"""
+import assert from 'node:assert/strict';
+const {parseQuota, submit, findSent} = await import(process.argv[1]);
+assert.deepEqual(parseQuota('empty'), {quota_display: null, quota_unknown: true, quota_exhausted: false});
+assert.deepEqual(parseQuota('  progressindicator "Free" [value=78, min=0, max=100]'),
+  {quota_display: 'Free \u5df2\u7528 78%', quota_unknown: false, quota_exhausted: false});
+assert.equal(parseQuota('progressindicator "Free" [value=100, min=0, max=100]').quota_exhausted, true);
+const job = {job_id: 'test', conversation: 'https://muse.ai/thread/saved', structured_prompt: 'prompt'};
+let url = 'https://muse.ai/thread/elsewhere';
+let pressed = false;
+const page = {
+  url: async () => url,
+  goto: async destination => { url = destination; },
+  waitForSelector: async () => {},
+  evaluate: async (_, payload) => {
+    if (payload.prompt) {
+      assert.equal(payload.stop, 'button[aria-label="\u505c\u6b62"]');
+      return true;
+    }
+    assert.equal(payload.marker, 'Infinite-Canvas \u4efb\u52a1 ID\uff1atest');
+    return pressed ? {message_id: 'sent'} : null;
+  },
+  press: async (_, key) => { assert.equal(key, 'Enter'); pressed = true; },
+  waitForFunction: async (_, payload) => {
+    assert.equal(payload.marker, 'Infinite-Canvas \u4efb\u52a1 ID\uff1atest');
+    assert.equal(payload.expectedPath, '/thread/saved');
+  },
+};
+assert.equal((await submit(page, job)).ok, false);
+assert.equal(pressed, false);
+url = job.conversation;
+assert.deepEqual(await submit(page, job), {ok: true, conversation: url, message_id: 'sent'});
+url = 'https://muse.ai/thread/elsewhere';
+assert.equal((await findSent(page, job)).conversation, job.conversation);
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script, bridge_url], check=True, timeout=15)
