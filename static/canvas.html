@@ -16,13 +16,13 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.08.28.1788924940"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.08.28.1788924938"></script>
-    <script src="/static/js/theme.js?v=2026.08.28.1788924902"></script>
-    <script src="/static/js/touch-mouse.js?v=2026.08.28.1788924904"></script>
-    <script src="/static/js/i18n.js?v=2026.09.19.1789824753"></script>
-    <link rel="stylesheet" href="/static/css/canvas.css?v=2026.09.19.1789824381">
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.08.28.1788924798">
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/theme.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/touch-mouse.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/i18n.js?v=2026.08.28.1798716232"></script>
+    <link rel="stylesheet" href="/static/css/canvas.css?v=2026.08.28.1798716232">
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.08.28.1798716232">
 </head>
 <body>
     <div id="shell" class="shell no-canvas">
@@ -354,8 +354,615 @@
         </div>
     </div>
 
-    <script src="/static/js/ltx-director-timeline.js?v=2026.08.28.1788924872"></script>
-    <script src="/static/js/canvas-conflict-recovery.js?v=20261102"></script>
-    <script src="/static/js/canvas.js?v=20261103.s04meta1"></script>
+    <script src="/static/js/ltx-director-timeline.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/canvas-conflict-recovery.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/canvas.js?v=2026.08.28.1798716232"></script>
+    <script>
+    (() => {
+        const provider = 'muse-web';
+        const endpoint = '/api/muse-video';
+        const roles = {
+            reference_image:'画面参考', first_frame:'起始画面', last_frame:'结束画面',
+            character:'角色', product:'产品', scene:'场景'
+        };
+        const stages = {
+            queued:'排队中', preparing:'准备中', uploading:'上传中', submitting:'正在提交',
+            sent:'已发送', waiting_reply:'等待 Muse 回复', generating:'生成中',
+            downloading:'下载中', completed:'已完成', needs_action:'需要处理',
+            needs_verification:'提交待核对', cancelled:'已撤销', stopped:'已停止等待', failed:'失败'
+        };
+        const running = new Set(['queued', 'preparing', 'uploading', 'submitting', 'sent', 'waiting_reply', 'generating', 'downloading']);
+        const unresolved = job => job.remote_pending || running.has(job.status) || ['needs_action', 'needs_verification'].includes(job.status);
+        const isMuse = node => node?.type === 'video' && node.apiProvider === provider;
+        const byId = id => nodes.find(node => node.id === id);
+        const busy = new Set();
+        const canWithdraw = job => job.status === 'queued' || (job.status === 'needs_action' && !job.remote_pending);
+        const dismissalKey = job => 'canvas_muse_dismissed:' + canvas.id + ':' + job.job_id;
+        function dismissed(job) {
+            try { return localStorage.getItem(dismissalKey(job)) === '1'; }
+            catch { return false; }
+        }
+        let state = null;
+        let account = null;
+        let accountError = '';
+        let checkingAccount = false;
+        let binding = false;
+        let openingLogin = false;
+        const accountBusy = () => checkingAccount || binding || openingLogin;
+
+        const notice = document.createElement('aside');
+        notice.className = 'generator-body bg-white text-slate-900 rounded-xl shadow-xl';
+        notice.style.cssText = 'position:fixed;right:16px;bottom:72px;z-index:40;width:min(340px,90vw);max-height:45vh;overflow:auto';
+        notice.hidden = true;
+        document.body.appendChild(notice);
+
+        async function request(path, body, statusView = false) {
+            const response = await fetch(endpoint + path, body === undefined ? {} : {
+                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+            });
+            const data = await response.json();
+            if (!response.ok || (!statusView && data.ok === false)) {
+                const detail = data.detail || data.error || data.message;
+                throw new Error(typeof detail === 'string' ? detail : detail?.message || `请求失败 (${response.status})`);
+            }
+            return data;
+        }
+
+        function action(label, callback, disabled = false) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'tool-btn';
+            button.textContent = label;
+            button.disabled = disabled;
+            button.onclick = event => {
+                event.stopPropagation();
+                return Promise.resolve().then(callback).catch(error => showErrorModal(error.message, 'Muse'));
+            };
+            return button;
+        }
+
+        function checkAccount() {
+            return updateAccount(false);
+        }
+
+        function openLogin() {
+            return updateAccount(true);
+        }
+
+        async function updateAccount(open) {
+            if (accountBusy()) return;
+            checkingAccount = !open;
+            openingLogin = open;
+            updatePanels();
+            try {
+                account = open
+                    ? await request('/open-login', {}, true)
+                    : await request('/status', undefined, true);
+                accountError = '';
+            } catch (error) {
+                account = null;
+                accountError = error.message;
+            } finally {
+                checkingAccount = false;
+                openingLogin = false;
+                updatePanels();
+            }
+        }
+
+        async function bindAccount() {
+            if (accountBusy() || !account?.ok || !account.logged_in || !account.account_id || account.account_bound) return;
+            if (!confirm(`确认绑定当前 Muse 账号${account.account_label ? '「' + account.account_label + '」' : '？请先在 Muse 网页核对账号。'}`)) return;
+            binding = true;
+            updatePanels();
+            try {
+                await request('/bind-account', {account_id:account.account_id, account_label:account.account_label});
+            } finally {
+                binding = false;
+                await checkAccount();
+            }
+        }
+
+        function renderAccount(panel) {
+            const message = document.createElement('div');
+            const quota = account?.quota_display || '额度未知';
+            let loginAction;
+            if (account && !account.ok) {
+                message.textContent = account.message || '无法启动或连接 ego-lite 浏览器';
+                loginAction = '启动并打开 Muse';
+            } else if (accountError) {
+                message.textContent = accountError;
+                loginAction = '启动并打开 Muse';
+            } else if (account?.ok && !account.logged_in) {
+                message.textContent = '未登录 Muse · 请在已打开的 Muse 页面完成登录 · ' + quota;
+                loginAction = '打开 Muse 页面';
+            } else if (account?.ok && account.logged_in) {
+                message.textContent = '已登录 · ' + (account.account_label || '账号名称未知') + ' · ' + quota
+                    + (account.account_bound ? ' · 已绑定' : '');
+            } else {
+                message.textContent = '正在检查 Muse 登录状态 · ' + quota;
+            }
+            panel.replaceChildren(message);
+            if (loginAction) panel.append(action(loginAction, openLogin, accountBusy()));
+            if (account?.account_paused || state?.jobs.some(job => job.status === 'needs_verification')) {
+                const warning = document.createElement('div');
+                warning.setAttribute('role', 'alert');
+                warning.className = 'rounded bg-amber-100 p-2 text-amber-900';
+                warning.textContent = 'Muse 账号已暂停发送。' + (account?.pause_reason === 'submission_unverified' ? '请继续检查提交待核对的任务。' : account?.pause_reason || '如有提交待核对的任务，请先继续检查。');
+                panel.append(warning);
+            }
+            if (account?.ok && account.logged_in && !account.account_bound && account.account_id) {
+                panel.append(action('确认绑定账号', bindAccount, accountBusy()));
+            }
+            panel.append(action('刷新账号状态', checkAccount, accountBusy()));
+        }
+
+        function outputUrl(job) {
+            return job.output_url || '';
+        }
+
+        function received(job) {
+            return nodes.some(node => node.type === 'output' && node.museReceivedJobs?.includes(job.job_id));
+        }
+
+        function deliver(job, out) {
+            const url = outputUrl(job);
+            if (!url || received(job)) return false;
+            if (!outputHasUrl(out, url)) {
+                out.images = [...(out.images || []), {url, kind:'video', viewed:false}];
+            }
+            out.museReceivedJobs = [...(out.museReceivedJobs || []), job.job_id];
+            return true;
+        }
+
+        function ensureOutput(node) {
+            const existing = outputNodesForSource(node.id)[0];
+            if (existing) return existing;
+            const out = addOutputNode({x:node.x + 460, y:node.y});
+            connections.push({id:uid('c'), from:node.id, to:out.id});
+            return out;
+        }
+
+        function claim(job) {
+            if (received(job)) return;
+            const source = byId(job.node_id);
+            const out = source ? ensureOutput(source) : addOutputNode();
+            if (deliver(job, out)) {
+                render();
+                scheduleSave();
+            }
+        }
+
+        function restoreResults(current) {
+            const changed = [];
+            for (const job of current.jobs) {
+                const out = byId(job.output_node_id);
+                if (job.status === 'completed' && !dismissed(job) && out?.type === 'output' && deliver(job, out)) changed.push(out.id);
+            }
+            if (changed.length) {
+                scheduleSave();
+                refreshNodes(changed);
+            }
+        }
+
+        async function poll(current) {
+            if (current !== state || canvas?.id !== current.id) return;
+            if (current.polling) return current.polling;
+            current.polling = loadJobs(current);
+            return current.polling;
+        }
+
+        async function loadJobs(current) {
+            clearTimeout(current.timer);
+            try {
+                const data = await request('/jobs?canvas_id=' + encodeURIComponent(current.id));
+                if (current !== state || canvas?.id !== current.id) return;
+                const pausedBefore = current.jobs.some(job => job.status === 'needs_verification');
+                current.jobs = [...data.jobs].reverse();
+                current.ready = true;
+                current.error = '';
+                restoreResults(current);
+                if (pausedBefore !== current.jobs.some(job => job.status === 'needs_verification')) void checkAccount();
+            } catch (error) {
+                current.error = error.message;
+                current.ready = false;
+            } finally {
+                current.polling = null;
+                if (current === state && canvas?.id === current.id) {
+                    updatePanels();
+                    if ((current.error && nodes.some(isMuse)) || current.jobs.some(unresolved)) {
+                        current.timer = setTimeout(() => poll(current), 3500);
+                    }
+                }
+            }
+        }
+
+        function updateJob(current, job) {
+            if (!job || current !== state || canvas?.id !== current.id) return;
+            current.jobs = [job, ...current.jobs.filter(item => item.job_id !== job.job_id)];
+            restoreResults(current);
+        }
+
+        async function jobAction(job, method) {
+            if (busy.has(job.job_id)) return;
+            if (method === 'cancel' && !canWithdraw(job) && !confirm('停止等待后，Muse 远端仍可能继续生成并消耗额度。继续吗？')) return;
+            const path = method === 'import' ? prompt('输入已下载视频的本机 MP4 文件路径')?.trim() : null;
+            if (method === 'import' && !path) return;
+            const current = state;
+            busy.add(job.job_id);
+            updatePanels();
+            try {
+                const data = await request('/jobs/' + encodeURIComponent(job.job_id) + '/' + method,
+                    method === 'import' ? {path} : {});
+                updateJob(current, data.job);
+            } finally {
+                busy.delete(job.job_id);
+                if (current.polling) await current.polling;
+                await poll(current);
+                void checkAccount();
+                updatePanels();
+            }
+        }
+
+        function taskCard(job, orphan = false) {
+            const card = document.createElement('div');
+            card.className = 'rounded-lg border p-2 space-y-1';
+            const title = document.createElement('div');
+            title.textContent = (orphan ? '待领取结果 · ' : '') + (stages[job.status] || job.status)
+                + (job.status === 'queued' && job.queue_position > 0 ? ` · 第 ${job.queue_position} 位` : '');
+            card.append(title);
+            const reason = job.error || job.message;
+            if (typeof reason === 'string' && reason) {
+                const detail = document.createElement('div');
+                detail.textContent = reason;
+                card.append(detail);
+            }
+            if (/^https?:\/\//i.test(job.conversation_url || '')) {
+                const link = document.createElement('a');
+                link.className = 'tool-btn';
+                link.href = job.conversation_url;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.textContent = '查看 Muse 原对话';
+                card.append(link);
+            }
+            const add = (label, method) => card.append(action(label, () => jobAction(job, method), busy.has(job.job_id)));
+            if (canWithdraw(job)) add('撤销排队', 'cancel');
+            if (['preparing', 'uploading', 'sent', 'waiting_reply', 'generating'].includes(job.status)) add('停止等待', 'cancel');
+            if (!canWithdraw(job) && ['needs_action', 'needs_verification', 'stopped'].includes(job.status)) add('继续检查', 'check');
+            if (['needs_action', 'stopped', 'failed'].includes(job.status)) {
+                if (job.attachment) add('重新下载', 'redownload');
+                add('导入已有视频', 'import');
+            }
+            if (job.structured_prompt) {
+                const details = document.createElement('details');
+                const summary = document.createElement('summary');
+                summary.textContent = '查看实际发送指令';
+                const content = document.createElement('pre');
+                content.className = 'whitespace-pre-wrap break-words';
+                content.textContent = job.structured_prompt;
+                details.append(summary, content);
+                card.append(details);
+            }
+            if (orphan && outputUrl(job)) {
+                card.append(action('领取视频', () => claim(job)), action('忽略结果', () => {
+                    localStorage.setItem(dismissalKey(job), '1');
+                    updateNotice();
+                }));
+            }
+            return card;
+        }
+
+        function updateNotice() {
+            const jobs = state?.id === canvas?.id ? state?.jobs || [] : [];
+            const cards = [];
+            for (const job of jobs) {
+                const orphan = job.status === 'completed' && !received(job) && !dismissed(job) && byId(job.output_node_id)?.type !== 'output';
+                if (orphan || (!isMuse(byId(job.node_id)) && job.status !== 'completed' && job.status !== 'cancelled')) {
+                    cards.push(taskCard(job, orphan));
+                }
+            }
+            notice.hidden = !cards.length;
+            notice.replaceChildren(...cards);
+        }
+
+        function inputsFor(node) {
+            const sources = orderedSources(node, generatorSources(node));
+            const images = sources.flatMap(source => imageRefsOnly(source.refs || []).filter(ref => ref.url).map((ref, index) => ({
+                key:JSON.stringify([source.id, index, ref.url]), path_or_url:ref.url, name:ref.name || source.label || '参考图'
+            })));
+            const byKey = new Map(images.map(image => [image.key, image]));
+            const ordered = [];
+            for (const {key, role} of node.museReferences || []) {
+                const image = byKey.get(key);
+                if (image) {
+                    ordered.push({...image, role:Object.hasOwn(roles, role) ? role : 'reference_image'});
+                    byKey.delete(key);
+                }
+            }
+            ordered.push(...[...byKey.values()].map(image => ({...image, role:'reference_image'})));
+            return {images:ordered, description:sources.map(source => source.prompt).filter(Boolean).join('\n\n').trim()};
+        }
+
+        function submission(node) {
+            const {images, description} = inputsFor(node);
+            const aspect_ratio = node.museAspect || 'original';
+            const duration_sec = node.museDuration || 5;
+            const resolution = node.museResolution || '720p';
+            const frameConstraint = images.some(image => ['first_frame', 'last_frame'].includes(image.role))
+                ? '起始和结束画面为创作约束，允许合理变化。' : '';
+            const prompt = [description, frameConstraint].filter(Boolean).join('\n\n');
+            const imageLines = images.map((image, index) => (index + 1) + '. ' + image.name + ' — ' + image.role);
+            const aspectLabel = aspect_ratio === 'original' ? '与原参考图保持一致的画幅比例' : aspect_ratio;
+            const resLabel = resolution === 'default' ? '默认（720p）' : resolution;
+            const preview = [
+                'Infinite-Canvas 任务 ID：[创建任务时分配]',
+                '只生成一条视频并返回一个可下载 MP4。'
+                    + '如需确认、额度不足或不支持参数，请说明并停止。请勿购买额度、换账号或使用付费 API。',
+                '画面比例：' + aspectLabel,
+                '分辨率：' + resLabel,
+                '时长：' + duration_sec + ' 秒',
+                '参考图（按上传顺序）：',
+                imageLines.join('\n') || '无',
+                '用户提示词原文：',
+                prompt
+            ].join('\n');
+            return {description, preview, payload:{prompt, aspect_ratio, duration_sec, resolution, images:images.map(({key, ...image}) => image)}};
+        }
+
+        async function submit(node) {
+            const current = state;
+            if (!isMuse(byId(node.id)) || current?.id !== canvas?.id || !current?.ready
+                || busy.has(node.id) || current.jobs.some(job => job.node_id === node.id && unresolved(job))
+                || !account?.logged_in || !account.account_bound || account.account_paused || accountBusy()
+                || current.jobs.some(job => job.status === 'needs_verification')) return;
+            const {description, payload} = submission(node);
+            if (!description) throw new Error('请先连接提示词节点。');
+            busy.add(node.id);
+            updatePanels();
+            try {
+                const out = ensureOutput(node);
+                render();
+                scheduleSave();
+                const data = await request('/jobs', {...payload, canvas_id:current.id, node_id:node.id, output_node_id:out.id});
+                updateJob(current, data.job);
+            } finally {
+                busy.delete(node.id);
+                current.ready = false;
+                updatePanels();
+                if (current.polling) await current.polling;
+                await poll(current);
+                void checkAccount();
+            }
+        }
+
+        function updatePanels() {
+            for (const panel of nodesEl.querySelectorAll('[data-muse-node]')) {
+                const node = byId(panel.dataset.museNode);
+                if (!isMuse(node)) continue;
+                renderAccount(panel.querySelector('[data-muse-account]'));
+                const tasks = panel.querySelector('[data-muse-tasks]');
+                const current = state?.id === canvas?.id ? state : null;
+                const jobs = (current?.jobs || []).filter(job => job.node_id === node.id);
+                const active = jobs.find(unresolved);
+                const latest = jobs[0];
+                const button = action(
+                    active ? '查看任务' : busy.has(node.id) ? '正在提交…' : '用 Muse 额度生成 1 条',
+                    () => { if (active) tasks.open = true; else return submit(node); },
+                    !active && (!current?.ready || busy.has(node.id) || accountBusy()
+                        || !account?.logged_in || !account.account_bound || account.account_paused
+                        || current.jobs.some(job => job.status === 'needs_verification'))
+                );
+                button.classList.add('gen-btn');
+                panel.querySelector('[data-muse-submit]').replaceChildren(button);
+                if (latest) {
+                    const job = active || latest;
+                    tasks.hidden = false;
+                    tasks.querySelector('summary').textContent = stages[job.status] +
+                        (job.status === 'queued' && job.queue_position > 0 ? ` · 第 ${job.queue_position} 位` : '');
+                    const signature = JSON.stringify([job, busy.has(job.job_id)]);
+                    if (tasks.dataset.museJob !== signature) {
+                        tasks.dataset.museJob = signature;
+                        tasks.querySelector('div').replaceChildren(taskCard(job));
+                    }
+                } else {
+                    tasks.hidden = true;
+                }
+                panel.querySelector('[data-muse-error]').textContent = current?.error ? '任务状态读取失败：' + current.error : '';
+            }
+            updateNotice();
+        }
+
+        function renderMuseBody(node) {
+            const wrap = document.createElement('div');
+            wrap.className = 'generator-body text-xs space-y-2';
+            wrap.dataset.museNode = node.id;
+            wrap.innerHTML = `
+                <label>视频来源 <select class="select-lite video-provider">${videoProviderOptions(provider)}</select></label>
+                <div data-muse-account aria-live="polite"></div>
+                <div>参考图 · 起始画面和结束画面是创作约束，允许合理变化，每种最多一张。</div>
+                <div data-muse-images class="space-y-1.5"></div>
+                <div class="gen-settings-row">
+                    <label>画幅 <select class="select-lite" data-muse-aspect>
+                        <option value="original">原画幅</option>
+                        ${['16:9','9:16','1:1','4:3','3:4','21:9'].map(value => `<option value="${value}">${value}</option>`).join('')}
+                    </select></label>
+                    <label>精度 <select class="select-lite" data-muse-resolution>
+                        <option value="720p">720p（推荐）</option>
+                        <option value="1080p">1080p</option>
+                        <option value="480p">480p</option>
+                        <option value="default">默认</option>
+                    </select></label>
+                    <label class="inline-flex items-center gap-1 flex-wrap">时长
+                        <select class="select-lite" data-muse-duration-preset>
+                            <option value="3">3s</option>
+                            <option value="5">5s</option>
+                            <option value="10">10s</option>
+                            <option value="15">15s</option>
+                            <option value="custom">自定义</option>
+                        </select>
+                        <span data-muse-duration-custom-wrap class="inline-flex items-center gap-1" hidden>
+                            <input type="number" min="1" max="30" step="1" class="select-lite w-14 text-center" data-muse-duration>
+                            <span>秒</span>
+                            <span class="text-[10px] text-slate-400">（最长不超过30秒）</span>
+                        </span>
+                    </label>
+                </div>
+                <details data-muse-preview><summary>查看最终发送指令</summary><pre class="whitespace-pre-wrap break-words"></pre><div>任务编号和上传文件名由服务端分配，提交后可在任务中查看实际指令。</div></details>
+                <div data-muse-submit></div>
+                <div data-muse-error role="status"></div>
+                <details data-muse-tasks hidden><summary></summary><div></div></details>
+            `;
+            wrap.onmousedown = event => event.stopPropagation();
+            wrap.onclick = event => event.stopPropagation();
+            const select = wrap.querySelector('.video-provider');
+            select.value = provider;
+            select.onchange = () => {
+                node.apiProvider = select.value;
+                sanitizeVideoNodeProviderModel(node);
+                render();
+                scheduleSave();
+            };
+            const preview = wrap.querySelector('[data-muse-preview]');
+            const syncPreview = () => { preview.querySelector('pre').textContent = submission(node).preview; };
+            preview.addEventListener('toggle', syncPreview);
+            const aspect = wrap.querySelector('[data-muse-aspect]');
+            const resolution = wrap.querySelector('[data-muse-resolution]');
+            const durationPreset = wrap.querySelector('[data-muse-duration-preset]');
+            const durationCustomWrap = wrap.querySelector('[data-muse-duration-custom-wrap]');
+            const duration = wrap.querySelector('[data-muse-duration]');
+            const presets = [3, 5, 10, 15];
+            const initialDur = Math.min(30, Math.max(1, Math.round(Number(node.museDuration) || 5)));
+            aspect.value = node.museAspect || 'original';
+            resolution.value = node.museResolution || '720p';
+            duration.value = initialDur;
+            if (presets.includes(initialDur)) {
+                durationPreset.value = String(initialDur);
+                durationCustomWrap.hidden = true;
+            } else {
+                durationPreset.value = 'custom';
+                durationCustomWrap.hidden = false;
+            }
+            aspect.onchange = () => { node.museAspect = aspect.value; syncPreview(); scheduleSave(); };
+            resolution.onchange = () => { node.museResolution = resolution.value; syncPreview(); scheduleSave(); };
+            durationPreset.onchange = () => {
+                if (durationPreset.value === 'custom') {
+                    durationCustomWrap.hidden = false;
+                    duration.focus();
+                } else {
+                    durationCustomWrap.hidden = true;
+                    const val = Number(durationPreset.value);
+                    duration.value = val;
+                    node.museDuration = val;
+                    syncPreview();
+                    scheduleSave();
+                }
+            };
+            duration.onchange = () => {
+                const val = Math.min(30, Math.max(1, Math.round(Number(duration.value) || 5)));
+                duration.value = val;
+                node.museDuration = val;
+                syncPreview();
+                scheduleSave();
+            };
+            const list = wrap.querySelector('[data-muse-images]');
+            function drawReferences() {
+                const {images} = inputsFor(node);
+                list.replaceChildren();
+                if (!images.length) list.textContent = '连接图片节点来添加参考图。';
+                images.forEach((image, index) => {
+                    const item = document.createElement('div');
+                    item.className = 'flex items-center gap-2 p-1.5 rounded-lg border border-slate-200 bg-slate-50/80 w-full box-border';
+                    item.innerHTML = `<span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-slate-800 text-white text-[10px] font-semibold shrink-0">${index + 1}</span>
+                        <div class="w-10 h-10 rounded overflow-hidden shrink-0 border border-slate-200 bg-white [&>img]:w-full [&>img]:h-full [&>img]:object-cover">${canvasPreviewImgHtml(image.path_or_url, 128)}</div>
+                        <select class="select-lite flex-1 min-w-0 text-xs" aria-label="参考图 ${index + 1} 角色">
+                        ${Object.entries(roles).map(([role, label]) => `<option value="${role}">${label}</option>`).join('')}
+                        </select>`;
+                    const persist = () => {
+                        node.museReferences = images.map(({key, role}) => ({key, role}));
+                        drawReferences();
+                        syncPreview();
+                        scheduleSave();
+                    };
+                    const roleSelect = item.querySelector('select');
+                    roleSelect.value = image.role;
+                    for (const option of roleSelect.options) {
+                        option.disabled = ['first_frame', 'last_frame'].includes(option.value)
+                            && images.some(other => other !== image && other.role === option.value);
+                    }
+                    roleSelect.onchange = () => { image.role = roleSelect.value; persist(); };
+                    function move(offset) {
+                        images.splice(index + offset, 0, images.splice(index, 1)[0]);
+                        persist();
+                    }
+                    const up = action('↑', () => move(-1), index === 0);
+                    const down = action('↓', () => move(1), index === images.length - 1);
+                    up.setAttribute('aria-label', '上移参考图 ' + (index + 1));
+                    down.setAttribute('aria-label', '下移参考图 ' + (index + 1));
+                    item.append(up, down);
+                    list.append(item);
+                });
+            }
+            drawReferences();
+            syncPreview();
+            queueMicrotask(updatePanels);
+            if (!account && !accountError) void checkAccount();
+            return wrap;
+        }
+
+        const originalProviderOptions = videoProviderOptions;
+        videoProviderOptions = id => originalProviderOptions(id) + `<option value="${provider}">Muse · 网页账号</option>`;
+        const originalSanitize = sanitizeVideoNodeProviderModel;
+        sanitizeVideoNodeProviderModel = node => { if (!isMuse(node)) originalSanitize(node); };
+        const originalVideoBody = renderVideoBody;
+        renderVideoBody = node => {
+            if (isMuse(node)) return renderMuseBody(node);
+            const wrap = originalVideoBody(node);
+            const select = wrap.querySelector('.video-provider');
+            const change = select.onchange;
+            select.onchange = event => {
+                if (select.value !== provider) return change(event);
+                event.stopPropagation();
+                node.apiProvider = provider;
+                render();
+                scheduleSave();
+                if (state && !state.ready && state.id === canvas?.id) void poll(state);
+                void checkAccount();
+            };
+            return wrap;
+        };
+
+        // The canvas, cascade and rerun entry points all share this function.
+        // Only the Muse button above can create a Muse job.
+        const runnable = id => !isMuse(byId(id));
+        const originalCascadeOrder = computeCascadeOrder;
+        computeCascadeOrder = id => runnable(id) ? originalCascadeOrder(id).filter(runnable) : [];
+        const originalWorkflowEdges = canvasWorkflowEdges;
+        canvasWorkflowEdges = () => originalWorkflowEdges().filter(edge => edge.every(runnable));
+        const originalWorkflowOrder = computeConnectedWorkflowOrder;
+        computeConnectedWorkflowOrder = id => runnable(id) ? originalWorkflowOrder(id) : [];
+        const originalRetry = retryNodeAndDownstream;
+        retryNodeAndDownstream = id => runnable(id) ? originalRetry(id) : Promise.resolve();
+        const originalRunVideo = runVideoNode;
+        runVideoNode = (id, opts) => isMuse(byId(id)) ? Promise.resolve() : originalRunVideo(id, opts);
+        const originalRender = render;
+        render = (...args) => {
+            originalRender(...args);
+            updateNotice();
+        };
+        const originalOpen = openCanvas;
+        openCanvas = async id => {
+            await originalOpen(id);
+            if (canvas?.id !== id) return;
+            if (state?.id === id) {
+                await poll(state);
+                return;
+            }
+            clearTimeout(state?.timer);
+            state = {id, jobs:[], ready:false};
+            updatePanels();
+            await poll(state);
+        };
+    })();
+    </script>
 </body>
 </html>

@@ -82,7 +82,7 @@ function canvasVideoPreviewHtml(url, size=512, attrs=''){
 function canvasVideoFallbackHtml(url, attrs=''){
     const original = canvasOriginalMediaUrl(url);
     const src = canvasDisplayMediaUrl(original);
-    return `<video src="${escapeAttr(src)}" data-url="${escapeAttr(original)}" muted preload="metadata" playsinline disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"${attrs ? ` ${attrs}` : ''}></video>`;
+    return `<video src="${escapeAttr(src)}" data-url="${escapeAttr(original)}" preload="metadata" playsinline disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"${attrs ? ` ${attrs}` : ''}></video>`;
 }
 function canvasVideoPlayerHtml(url, attrs=''){
     const original = canvasOriginalMediaUrl(url);
@@ -4367,7 +4367,8 @@ function clearImageNodeDropState(e, highlightEl){
 async function handleImageNodeDropEvent(e, nodeId, highlightEl){
     if(hasOutputImageDrag(e.dataTransfer)){
         clearImageNodeDropState(e, highlightEl);
-        setImageNodeFromOutput(nodeId, e.dataTransfer.getData('application/x-canvas-output-image'));
+        setImageNodeFromOutput(nodeId, e.dataTransfer.getData('application/x-canvas-output-image'),
+            e.dataTransfer.getData('application/x-canvas-output-kind'));
         return;
     }
     const payload = await resolveImageDropPayload(e.dataTransfer);
@@ -4426,13 +4427,15 @@ async function fillImageNode(nodeId, files, opts={}){
         scheduleSave();
     }
 }
-function setImageNodeFromOutput(nodeId, url){
+function setImageNodeFromOutput(nodeId, url, explicitKind=''){
     const node = nodes.find(n => n.id === nodeId);
-    if(!node || node.type !== 'image' || !url || isVideoUrl(url) || isAudioUrl(url)) return;
+    if(!node || node.type !== 'image' || !url) return;
+    const kind = outputDropMediaKind(url, explicitKind);
+    if(!kind) return;
     pushUndo();
     node.url = url;
     node.name = outputImageName(url);
-    node.mediaKind = 'image';
+    node.mediaKind = kind;
     render();
     scheduleSave();
 }
@@ -6601,6 +6604,15 @@ function bindOutputWrap(wrap, node){
     const del = wrap.querySelector('.output-del');
     const recoverQuery = wrap.querySelector('.output-recover-query');
     const outputDragUrl = () => img?.dataset.url || video?.dataset.url || audio?.dataset.url || wrap.dataset.outputUrl || '';
+    const setOutputDragData = (transfer, url) => {
+        const meta = outputMetaFor(url, node);
+        const kind = String(meta.kind || meta.mediaKind || '').toLowerCase()
+            || (audio || wrap.classList.contains('output-audio-wrap') ? 'audio'
+                : fileCard ? 'file'
+                : video || img?.dataset.previewKind === 'video' ? 'video' : '');
+        transfer.setData('application/x-canvas-output-image', url);
+        if(kind) transfer.setData('application/x-canvas-output-kind', kind);
+    };
     wrap.draggable = Boolean(outputDragUrl());
     wrap.ondragstart = e => {
         const url = outputDragUrl();
@@ -6608,7 +6620,7 @@ function bindOutputWrap(wrap, node){
         e.stopPropagation();
         wrap.dataset.dragging = '1';
         e.dataTransfer.effectAllowed = 'copy';
-        e.dataTransfer.setData('application/x-canvas-output-image', url);
+        setOutputDragData(e.dataTransfer, url);
         e.dataTransfer.setData('text/uri-list', url);
         e.dataTransfer.setData('text/plain', url);
         if(img) setOutputDragPreview(e, img);
@@ -6621,7 +6633,7 @@ function bindOutputWrap(wrap, node){
             img.dataset.dragging = '1';
             setOutputDragPreview(e, img);
             e.dataTransfer.effectAllowed = 'copy';
-            e.dataTransfer.setData('application/x-canvas-output-image', img.dataset.url);
+            setOutputDragData(e.dataTransfer, img.dataset.url);
             e.dataTransfer.setData('text/uri-list', img.dataset.url);
         };
         img.ondragend = () => setTimeout(() => { delete img.dataset.dragging; }, 0);
@@ -14366,11 +14378,17 @@ function navigateOutputLightbox(direction){
     openOutputLightbox(next.url, nextOut);
     return true;
 }
-function createImageCardFromOutput(url, point){
+function outputDropMediaKind(url, explicitKind){
+    const mediaKind = mediaKindForRef(explicitKind ? {url, kind:explicitKind} : url);
+    if(explicitKind && explicitKind.toLowerCase() !== mediaKind) return '';
+    return ['image','video','audio'].includes(mediaKind) ? mediaKind : '';
+}
+function createImageCardFromOutput(url, point, explicitKind=''){
     if(!ensureCanvas() || !url) return;
-    if(mediaKindForRef(url) !== 'image') return;
+    const mediaKind = outputDropMediaKind(url, explicitKind);
+    if(!mediaKind) return;
     const p = point || defaultPoint(0, 0);
-    nodes.push({id:uid('img'), type:'image', x:p.x, y:p.y, url, name:outputImageName(url)});
+    nodes.push({id:uid('img'), type:'image', x:p.x, y:p.y, url, name:outputImageName(url), mediaKind});
     render();
     scheduleSave();
 }
@@ -15016,6 +15034,7 @@ function openOutputLightbox(url, out){
                 ? `${outputLightboxVideo.videoWidth} x ${outputLightboxVideo.videoHeight}`
                 : 'Video', meta);
         };
+        outputLightboxVideo.muted = false;
         outputLightboxVideo.src = canvasDisplayMediaUrl(url, outputDownloadName(url));
         outputPreview.ondblclick = null;
         outputDownloadBtn.onclick = e => {
@@ -16365,7 +16384,8 @@ board.addEventListener('drop', async e => {
     dropOverlay.classList.remove('active');
     if(e.target.closest?.('.image-node')) return;
     if(hasOutputImageDrag(e.dataTransfer)) {
-        createImageCardFromOutput(e.dataTransfer.getData('application/x-canvas-output-image'), screenToWorld(e.clientX, e.clientY));
+        createImageCardFromOutput(e.dataTransfer.getData('application/x-canvas-output-image'), screenToWorld(e.clientX, e.clientY),
+            e.dataTransfer.getData('application/x-canvas-output-kind'));
         return;
     }
     if(Array.from(e.dataTransfer?.types || []).includes('application/x-canvas-asset')){
