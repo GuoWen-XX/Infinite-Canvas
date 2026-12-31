@@ -5,6 +5,7 @@ import {pathToFileURL} from 'node:url';
 const SITE = 'https://muse.ai';
 const CHAT = 'IC 视频生成';
 const SPACE = 'IC Video Generation';
+const THREAD_INIT = 'IC 视频生成：初始化专用视频生成旁聊。现在不需要生成视频，请仅回复“收到”即可。';
 const STOP = 'button[aria-label="\u505c\u6b62"]';
 const REMOVE_ATTACHMENT = 'button[aria-label*="\u79fb\u9664"], button[aria-label*="\u5220\u9664"], button[aria-label*="Remove"]';
 const jobMarker = job => `Infinite-Canvas \u4efb\u52a1 ID\uff1a${job.job_id}`;
@@ -22,7 +23,13 @@ const loginStatus = live => live.ok && !live.logged_in ? {
 } : live;
 
 function threadUrl(value) {
-  const url = new URL(value, SITE);
+  if (typeof value !== 'string' || !value) return null;
+  let url;
+  try {
+    url = new URL(value, SITE);
+  } catch {
+    return null;
+  }
   return url.origin === SITE && /^\/thread\/(?!new$)[\w-]+$/.test(url.pathname)
     ? SITE + url.pathname : null;
 }
@@ -118,11 +125,15 @@ async function openNamedThread(page) {
   }, {rows: THREAD_ROWS, name: CHAT});
   if (index === -2) throw new Error('找到多个同名旁聊，请先人工核对');
   if (index < 0) return false;
-  await page.click(`${THREAD_ROWS} >> nth=${index}`);
-  await page.waitForFunction(({rows, name}) => /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname)
-    && document.querySelector(`${rows}[aria-current="page"] span[title]`)?.getAttribute('title') === name,
-  {rows: THREAD_ROWS, name: CHAT}, {timeout: 10000});
-  return true;
+  try {
+    await page.click(`${THREAD_ROWS} >> nth=${index}`);
+    await page.waitForFunction(({rows, name}) => /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname)
+      && document.querySelector(`${rows}[aria-current="page"] span[title]`)?.getAttribute('title') === name,
+    {rows: THREAD_ROWS, name: CHAT}, {timeout: 10000});
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function messages(page, job, conversation) {
@@ -185,19 +196,66 @@ async function messages(page, job, conversation) {
   }, {marker: jobMarker(job), messageId: job.message_id, stop: STOP, path: new URL(conversation).pathname});
 }
 
-async function prepare(page, job) {
+async function createDedicatedThread(page) {
+  const draft = SITE + '/thread/new';
   try {
-    if (job.conversation) {
-      const url = threadUrl(job.conversation);
-      if (!url) return failure('已保存的 Muse 旁聊地址无效');
-      if (threadUrl(await page.url()) !== url) await page.goto(url);
-    } else if (!(await openNamedThread(page))) {
-      return failure('请先在 Muse 准备已保存的「' + CHAT + '」旁聊，再提交任务');
-    }
+    await page.goto(draft);
+    await page.waitForSelector(COMPOSER, {timeout: 10000});
+    if (await page.url() !== draft) return null;
+    await page.fill(COMPOSER, THREAD_INIT);
+    await page.press(COMPOSER, 'Enter');
+    await page.waitForFunction(() => /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname),
+      undefined, {timeout: 25000});
     const conversation = threadUrl(await page.url());
-    if (!conversation || (job.conversation && conversation !== job.conversation)) {
-      return failure('无法打开已保存的 Muse 旁聊');
+    if (!conversation) return null;
+    await page.waitForFunction(({selector, stop, path}) => {
+      const composer = document.querySelector(selector);
+      return location.pathname === path && composer?.getClientRects().length && !document.querySelector(stop);
+    }, {selector: COMPOSER, stop: STOP, path: new URL(conversation).pathname}, {timeout: 15000});
+    return threadUrl(await page.url()) === conversation ? conversation : null;
+  } catch {
+    return null;
+  }
+}
+
+async function isThreadAccessible(page, expectedUrl) {
+  try {
+    if (threadUrl(await page.url()) !== expectedUrl) await page.goto(expectedUrl);
+    await page.waitForSelector(COMPOSER, {timeout: 6000});
+    if (threadUrl(await page.url()) !== expectedUrl) return false;
+    return await page.evaluate(({selector, path}) => {
+      const composer = document.querySelector(selector);
+      if (location.pathname !== path || !composer || composer.matches(':disabled,[readonly],[aria-disabled="true"]')) {
+        return false;
+      }
+      const notices = document.body.cloneNode(true);
+      notices.querySelectorAll('[role="log"], nav, script, style').forEach(node => node.remove());
+      return !/找不到对话|对话不存在|已删除|已归档|conversation not found|thread not found|\barchived\b/i.test(notices.textContent);
+    }, {selector: COMPOSER, path: new URL(expectedUrl).pathname});
+  } catch {
+    return false;
+  }
+}
+
+export async function prepare(page, job) {
+  try {
+    const expected = threadUrl(job.conversation);
+    let recreated = false;
+    let conversation = null;
+    if (expected && await isThreadAccessible(page, expected)) {
+      conversation = expected;
+    } else if (await openNamedThread(page)) {
+      const candidate = threadUrl(await page.url());
+      if (candidate && await isThreadAccessible(page, candidate)) {
+        conversation = candidate;
+        recreated = Boolean(job.conversation);
+      }
     }
+    if (!conversation) {
+      conversation = await createDedicatedThread(page);
+      recreated = true;
+    }
+    if (!conversation) return failure('无法自动创建专用 Muse 旁聊，请检查浏览器状态');
     await page.waitForSelector(COMPOSER, {timeout: 10000});
     const busy = await page.evaluate(({selector, stop, remove}) => {
       const composer = document.querySelector(selector);
@@ -217,7 +275,7 @@ async function prepare(page, job) {
       }, job.images.map(image => image.name), {timeout: 25000});
     }
     await page.fill(COMPOSER, job.structured_prompt);
-    return {ok: true, conversation};
+    return {ok: true, conversation, conversation_recreated: recreated};
   } catch {
     return failure('无法准备 Muse 旁聊或参考图');
   }
@@ -250,17 +308,12 @@ export async function submit(page, job) {
 }
 
 export async function findSent(page, job) {
-  const expected = job.conversation && threadUrl(job.conversation);
-  if (job.conversation && !expected) return null;
-  if (expected) {
-    if (threadUrl(await page.url()) !== expected) await page.goto(expected);
-  } else if (!(await openNamedThread(page))) {
-    // Older queue files may lack an address. Only search the unique dedicated side chat.
-    return null;
-  }
+  const expected = threadUrl(job.conversation);
+  if (!expected) return null;
+  if (threadUrl(await page.url()) !== expected) await page.goto(expected);
   await page.waitForSelector('[role="log"]', {timeout: 10000}).catch(() => {});
   const conversation = threadUrl(await page.url());
-  if (!conversation || (expected && conversation !== expected)) return null;
+  if (conversation !== expected) return null;
   const sent = await messages(page, job, conversation);
   return sent ? {...sent, conversation} : null;
 }
@@ -379,7 +432,11 @@ async function mock({action, job, destination, logged_in}) {
   }
   const sent = {ok: true, conversation: job.conversation || `${SITE}/thread/mock-video`,
     message_id: `mock-${job.job_id}`};
-  if (action === 'prepare') return {ok: true, conversation: sent.conversation};
+  if (action === 'prepare') {
+    const recreated = !job.conversation || /deleted|archived/i.test(job.conversation);
+    return {ok: true, conversation: recreated ? `${SITE}/thread/mock-recreated` : sent.conversation,
+      conversation_recreated: recreated};
+  }
   if (action === 'submit') return sent;
   if (action === 'poll') return {...sent, status: 'downloading', attachment: {name: 'mock.mp4'}};
   if (action === 'download') {

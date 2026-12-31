@@ -310,7 +310,7 @@ def test_disconnect_pauses_and_check_does_not_resubmit(environment):
     def timeout(job):
         state = json.loads(queue.store.read_text(encoding="utf-8"))
         assert state["jobs"][job["job_id"]]["status"] == "submitting"
-        assert state["jobs"][job["job_id"]]["conversation"] == "https://muse.ai/thread/mock-video"
+        assert state["jobs"][job["job_id"]]["conversation"] == "https://muse.ai/thread/mock-recreated"
         assert job["conversation"] == state["jobs"][job["job_id"]]["conversation"]
         raise subprocess.TimeoutExpired("mock", 1)
 
@@ -433,6 +433,7 @@ def test_cancelling_upload_never_enters_submit(environment):
     assert queue.step()
     assert queue.get(job["id"])["status"] == "cancelled"
     assert ("submit", job["id"]) not in bridge.calls
+    assert queue.state["account"].get("conversation") is None
 
 
 def test_background_worker_wakes_and_completes(tmp_path):
@@ -464,6 +465,75 @@ def test_unsaved_thread_does_not_enter_submitting(environment):
     bridge.override["prepare"] = lambda **_: {"ok": True, "conversation": "https://muse.ai/thread/new"}
     queue.step()
     assert queue.get(job["id"])["status"] == "needs_action"
+    assert ("submit", job["id"]) not in bridge.calls
+
+
+def test_first_prepare_persists_new_thread_before_submit(environment):
+    queue, bridge, client = environment
+    bind(client)
+    assert queue.state["account"].get("conversation") is None
+    job = new_job(client)
+    expected = "https://muse.ai/thread/mock-recreated"
+
+    def submit(job):
+        persisted = json.loads(queue.store.read_text(encoding="utf-8"))
+        assert persisted["account"]["conversation"] == expected
+        assert persisted["jobs"][job["job_id"]]["conversation"] == expected
+        assert persisted["jobs"][job["job_id"]]["status"] == "submitting"
+        return bridge.mock("submit", job=job)
+
+    bridge.override["submit"] = submit
+    queue.step()
+    assert queue.get(job["id"])["status"] == "sent"
+
+
+@pytest.mark.parametrize("old_status,thread", [
+    ("completed", "archived"),
+    ("failed", "deleted"),
+])
+def test_thread_recreation_preserves_historical_jobs_and_checks(environment, old_status, thread):
+    queue, bridge, client = environment
+    bind(client)
+    old_url = f"https://muse.ai/thread/mock-{thread}"
+    new_url = "https://muse.ai/thread/mock-recreated"
+    old = new_job(client)
+    bridge.override["prepare"] = lambda **_: {"ok": True, "conversation": old_url}
+    queue.step()
+    queue.step()
+    if old_status == "failed":
+        bridge.override["download"] = lambda **_: {"ok": False}
+    queue.step()
+    assert queue.get(old["id"])["status"] == old_status
+    del bridge.override["prepare"]
+    new = new_job(client, "replacement")
+    queue.step()
+    assert queue.get(new["id"])["status"] == "sent"
+    assert queue.get(new["id"])["conversation"] == new_url
+    assert queue.get(old["id"])["conversation"] == old_url
+    assert queue.state["account"]["conversation"] == new_url
+    if old_status == "failed":
+        def poll(job):
+            assert job["conversation"] == old_url
+            return bridge.mock("poll", job=job)
+
+        bridge.override["poll"] = poll
+        bridge.calls.clear()
+        assert act(client, old, "check")["conversation"] == old_url
+        assert bridge.calls == [("poll", old["id"])]
+        assert queue.state["account"]["conversation"] == new_url
+
+
+@pytest.mark.parametrize("flag", [{}, {"conversation_recreated": False}])
+def test_unexpected_prepare_thread_change_never_submits(environment, flag):
+    queue, bridge, client = environment
+    bind(client)
+    saved = "https://muse.ai/thread/saved"
+    queue.state["account"]["conversation"] = saved
+    bridge.override["prepare"] = lambda **_: {"ok": True, "conversation": "https://muse.ai/thread/other", **flag}
+    job = new_job(client)
+    queue.step()
+    assert queue.get(job["id"])["status"] == "needs_action"
+    assert queue.state["account"]["conversation"] == saved
     assert ("submit", job["id"]) not in bridge.calls
 
 
@@ -544,6 +614,49 @@ def test_media_paths_require_authorized_resolved_roots(environment, tmp_path):
     assert act(client, job, "import", {"path": str(secret_video)})["status"] == "completed"
     assert new_job(client, "configured", images=[
         {"path_or_url": str(secret_image), "role": "reference", "name": "test.png"}])["images"]
+
+
+def test_bridge_prepare_creates_side_chat_without_sending_video_draft():
+    bridge_url = (Path(__file__).resolve().parents[1] / "tools/muse_bridge.mjs").as_uri()
+    script = r"""
+import assert from 'node:assert/strict';
+const {prepare, findSent} = await import(process.argv[1]);
+const created = 'https://muse.ai/thread/created';
+const old = 'https://muse.ai/thread/archived';
+for (const original of [null, old]) {
+  let url = 'https://muse.ai/';
+  let value = '';
+  let sends = 0;
+  const page = {
+    url: async () => url,
+    goto: async destination => { url = destination; },
+    waitForSelector: async () => {},
+    waitForFunction: async () => {},
+    evaluate: async (_, args) => {
+      if (args.path === '/thread/archived') return false;
+      if (args.rows) return -1;
+      return null;
+    },
+    fill: async (_, draft) => { value = draft; },
+    press: async (_, key) => {
+      assert.equal(key, 'Enter');
+      assert.equal(url, 'https://muse.ai/thread/new');
+      assert.equal(value,
+        'IC \u89c6\u9891\u751f\u6210\uff1a\u521d\u59cb\u5316\u4e13\u7528\u89c6\u9891\u751f\u6210\u65c1\u804a\u3002\u73b0\u5728\u4e0d\u9700\u8981\u751f\u6210\u89c6\u9891\uff0c\u8bf7\u4ec5\u56de\u590d\u201c\u6536\u5230\u201d\u5373\u53ef\u3002');
+      sends++;
+      url = created;
+    },
+  };
+  const job = {conversation: original, job_id: 'test', images: [], structured_prompt: 'video draft'};
+  assert.deepEqual(await prepare(page, job), {ok: true, conversation: created, conversation_recreated: true});
+  assert.equal(value, 'video draft');
+  assert.equal(sends, 1);
+  assert.equal(await findSent(page, job), null);
+  assert.equal(sends, 1);
+  assert.equal(url, original || created);
+}
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script, bridge_url], check=True, timeout=15)
 
 
 def test_bridge_quota_unicode_and_thread_recovery_without_browser():

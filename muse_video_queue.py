@@ -397,11 +397,16 @@ class MuseVideoQueue:
             if job["status"] != "uploading" or self.closing.is_set():
                 return
             conversation = prepared.get("conversation")
+            original = request["conversation"]
+            recreated = prepared.get("conversation_recreated") is True
+            allowed_change = recreated and not job.get("remote_pending") and not job.get("submitted_at")
             if not (prepared.get("ok") and isinstance(conversation, str)
                     and THREAD_URL.fullmatch(conversation)
-                    and request["conversation"] in (None, conversation)):
+                    and (original is None or original == conversation or allowed_change)):
                 self._update(job, "needs_action", prepared.get("message", "Muse 需要已保存的专用旁聊"))
                 return
+            if original is None or recreated:
+                self.state["account"]["conversation"] = conversation
             self._update(job, "submitting", remote_pending=True, submitted_at=now(), conversation=conversation)
             request = deepcopy(job)
         reply = self._call("submit", job=request)
@@ -414,7 +419,6 @@ class MuseVideoQueue:
                     self._save()
                 return
             if confirmed:
-                self.state["account"]["conversation"] = conversation
                 self._update(job, "sent", **fields)
             elif reply.get("definitely_not_sent"):
                 self._update(job, "needs_action", reply.get("message", "Muse 需要人工处理"),
@@ -442,7 +446,7 @@ class MuseVideoQueue:
             conversation = result.get("conversation")
             message_id = result.get("message_id")
             if not (isinstance(conversation, str) and THREAD_URL.fullmatch(conversation) and message_id
-                    and job.get("conversation") in (None, conversation)):
+                    and job.get("conversation") == conversation):
                 return
             fields = {"conversation": conversation, "message_id": message_id}
             status = result.get("status", "waiting_reply")
@@ -454,7 +458,6 @@ class MuseVideoQueue:
                 fields["attachment"] = result["attachment"]
             if start == "needs_verification":
                 self.state["pause_reason"] = None
-            self.state["account"]["conversation"] = conversation
             if job.get("output_url") and status in {"downloading", "failed"}:
                 self._update(job, "completed", remote_pending=False, **fields)
             else:
