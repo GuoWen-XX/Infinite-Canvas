@@ -658,23 +658,26 @@
             const {images, description} = inputsFor(node);
             const aspect_ratio = node.museAspect || 'original';
             const duration_sec = node.museDuration || 5;
+            const resolution = node.museResolution || '720p';
             const frameConstraint = images.some(image => ['first_frame', 'last_frame'].includes(image.role))
                 ? '起始和结束画面为创作约束，允许合理变化。' : '';
             const prompt = [description, frameConstraint].filter(Boolean).join('\n\n');
             const imageLines = images.map((image, index) => (index + 1) + '. ' + image.name + ' — ' + image.role);
             const aspectLabel = aspect_ratio === 'original' ? '与原参考图保持一致的画幅比例' : aspect_ratio;
+            const resLabel = resolution === 'default' ? '默认（720p）' : resolution;
             const preview = [
                 'Infinite-Canvas 任务 ID：[创建任务时分配]',
                 '只生成一条视频并返回一个可下载 MP4。'
                     + '如需确认、额度不足或不支持参数，请说明并停止。请勿购买额度、换账号或使用付费 API。',
                 '画面比例：' + aspectLabel,
+                '分辨率：' + resLabel,
                 '时长：' + duration_sec + ' 秒',
                 '参考图（按上传顺序）：',
                 imageLines.join('\n') || '无',
                 '用户提示词原文：',
                 prompt
             ].join('\n');
-            return {description, preview, payload:{prompt, aspect_ratio, duration_sec, images:images.map(({key, ...image}) => image)}};
+            return {description, preview, payload:{prompt, aspect_ratio, duration_sec, resolution, images:images.map(({key, ...image}) => image)}};
         }
 
         async function submit(node) {
@@ -754,6 +757,12 @@
                         <option value="original">原画幅</option>
                         ${['16:9','9:16','1:1','4:3','3:4','21:9'].map(value => `<option value="${value}">${value}</option>`).join('')}
                     </select></label>
+                    <label>精度 <select class="select-lite" data-muse-resolution>
+                        <option value="720p">720p（推荐）</option>
+                        <option value="1080p">1080p</option>
+                        <option value="480p">480p</option>
+                        <option value="default">默认</option>
+                    </select></label>
                     <label class="inline-flex items-center gap-1 flex-wrap">时长
                         <select class="select-lite" data-muse-duration-preset>
                             <option value="3">3s</option>
@@ -788,12 +797,14 @@
             const syncPreview = () => { preview.querySelector('pre').textContent = submission(node).preview; };
             preview.addEventListener('toggle', syncPreview);
             const aspect = wrap.querySelector('[data-muse-aspect]');
+            const resolution = wrap.querySelector('[data-muse-resolution]');
             const durationPreset = wrap.querySelector('[data-muse-duration-preset]');
             const durationCustomWrap = wrap.querySelector('[data-muse-duration-custom-wrap]');
             const duration = wrap.querySelector('[data-muse-duration]');
             const presets = [3, 5, 10, 15];
             const initialDur = Math.min(30, Math.max(1, Math.round(Number(node.museDuration) || 5)));
             aspect.value = node.museAspect || 'original';
+            resolution.value = node.museResolution || '720p';
             duration.value = initialDur;
             if (presets.includes(initialDur)) {
                 durationPreset.value = String(initialDur);
@@ -803,6 +814,7 @@
                 durationCustomWrap.hidden = false;
             }
             aspect.onchange = () => { node.museAspect = aspect.value; syncPreview(); scheduleSave(); };
+            resolution.onchange = () => { node.museResolution = resolution.value; syncPreview(); scheduleSave(); };
             durationPreset.onchange = () => {
                 if (durationPreset.value === 'custom') {
                     durationCustomWrap.hidden = false;

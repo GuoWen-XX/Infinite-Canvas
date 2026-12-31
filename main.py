@@ -7992,6 +7992,7 @@ class MuseJobBody(BaseModel):
     prompt: str = Field(min_length=1)
     aspect_ratio: str = Field(pattern=r"^(original|[1-9][0-9]*:[1-9][0-9]*)$")
     duration_sec: int = Field(ge=1, le=30)
+    resolution: str = Field(default="720p", pattern=r"^(default|480p|720p|1080p)$")
     images: list[MuseImageBody] = Field(default_factory=list)
 
 
