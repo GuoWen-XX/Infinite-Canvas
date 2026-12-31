@@ -754,7 +754,20 @@
                         <option value="original">原画幅</option>
                         ${['16:9','9:16','1:1','4:3','3:4','21:9'].map(value => `<option value="${value}">${value}</option>`).join('')}
                     </select></label>
-                    <label>时长 <input type="number" min="1" max="30" step="1" class="select-lite w-16 text-center" data-muse-duration> 秒 <span class="text-[10px] text-slate-400">（最长30秒）</span></label>
+                    <label class="inline-flex items-center gap-1 flex-wrap">时长
+                        <select class="select-lite" data-muse-duration-preset>
+                            <option value="3">3s</option>
+                            <option value="5">5s</option>
+                            <option value="10">10s</option>
+                            <option value="15">15s</option>
+                            <option value="custom">自定义</option>
+                        </select>
+                        <span data-muse-duration-custom-wrap class="inline-flex items-center gap-1" hidden>
+                            <input type="number" min="1" max="30" step="1" class="select-lite w-14 text-center" data-muse-duration>
+                            <span>秒</span>
+                            <span class="text-[10px] text-slate-400">（最长不超过30秒）</span>
+                        </span>
+                    </label>
                 </div>
                 <details data-muse-preview><summary>查看最终发送指令</summary><pre class="whitespace-pre-wrap break-words"></pre><div>任务编号和上传文件名由服务端分配，提交后可在任务中查看实际指令。</div></details>
                 <div data-muse-submit></div>
@@ -775,10 +788,34 @@
             const syncPreview = () => { preview.querySelector('pre').textContent = submission(node).preview; };
             preview.addEventListener('toggle', syncPreview);
             const aspect = wrap.querySelector('[data-muse-aspect]');
+            const durationPreset = wrap.querySelector('[data-muse-duration-preset]');
+            const durationCustomWrap = wrap.querySelector('[data-muse-duration-custom-wrap]');
             const duration = wrap.querySelector('[data-muse-duration]');
+            const presets = [3, 5, 10, 15];
+            const initialDur = Math.min(30, Math.max(1, Math.round(Number(node.museDuration) || 5)));
             aspect.value = node.museAspect || 'original';
-            duration.value = Math.min(30, Math.max(1, Math.round(Number(node.museDuration) || 5)));
+            duration.value = initialDur;
+            if (presets.includes(initialDur)) {
+                durationPreset.value = String(initialDur);
+                durationCustomWrap.hidden = true;
+            } else {
+                durationPreset.value = 'custom';
+                durationCustomWrap.hidden = false;
+            }
             aspect.onchange = () => { node.museAspect = aspect.value; syncPreview(); scheduleSave(); };
+            durationPreset.onchange = () => {
+                if (durationPreset.value === 'custom') {
+                    durationCustomWrap.hidden = false;
+                    duration.focus();
+                } else {
+                    durationCustomWrap.hidden = true;
+                    const val = Number(durationPreset.value);
+                    duration.value = val;
+                    node.museDuration = val;
+                    syncPreview();
+                    scheduleSave();
+                }
+            };
             duration.onchange = () => {
                 const val = Math.min(30, Math.max(1, Math.round(Number(duration.value) || 5)));
                 duration.value = val;
