@@ -288,11 +288,12 @@ class MuseVideoQueue:
     @staticmethod
     def _prompt(job):
         images = "\n".join(f'{i["name"]} — {i["role"]}' for i in job["images"]) or "无"
+        aspect = "与原参考图保持一致的画幅比例" if job["aspect_ratio"] == "original" else job["aspect_ratio"]
         return (
             f'Infinite-Canvas 任务 ID：{job["job_id"]}\n'
             '只生成一条视频并返回一个可下载 MP4。'
             '如需确认、额度不足或不支持参数，请说明并停止。请勿购买额度、换账号或使用付费 API。\n'
-            f'画面比例：{job["aspect_ratio"]}\n时长：{job["duration_sec"]} 秒\n'
+            f'画面比例：{aspect}\n时长：{job["duration_sec"]} 秒\n'
             f'参考图（按上传顺序）：\n{images}\n用户提示词原文：\n{job["prompt"]}'
         )
 

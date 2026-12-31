@@ -16,13 +16,13 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.08.28.1788924940"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.08.28.1788924938"></script>
-    <script src="/static/js/theme.js?v=2026.08.28.1788924902"></script>
-    <script src="/static/js/touch-mouse.js?v=2026.08.28.1788924904"></script>
-    <script src="/static/js/i18n.js?v=2026.09.19.1789824753"></script>
-    <link rel="stylesheet" href="/static/css/canvas.css?v=2026.09.19.1789824381">
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.08.28.1788924798">
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/theme.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/touch-mouse.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/i18n.js?v=2026.08.28.1798716232"></script>
+    <link rel="stylesheet" href="/static/css/canvas.css?v=2026.08.28.1798716232">
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.08.28.1798716232">
 </head>
 <body>
     <div id="shell" class="shell no-canvas">
@@ -354,9 +354,9 @@
         </div>
     </div>
 
-    <script src="/static/js/ltx-director-timeline.js?v=2026.08.28.1788924872"></script>
-    <script src="/static/js/canvas-conflict-recovery.js?v=20261102"></script>
-    <script src="/static/js/canvas.js?v=20261103.s04meta1"></script>
+    <script src="/static/js/ltx-director-timeline.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/canvas-conflict-recovery.js?v=2026.08.28.1798716232"></script>
+    <script src="/static/js/canvas.js?v=2026.08.28.1798716232"></script>
     <script>
     (() => {
         const provider = 'muse-web';
@@ -656,17 +656,18 @@
 
         function submission(node) {
             const {images, description} = inputsFor(node);
-            const aspect_ratio = node.museAspect || '16:9';
+            const aspect_ratio = node.museAspect || 'original';
             const duration_sec = node.museDuration || 5;
             const frameConstraint = images.some(image => ['first_frame', 'last_frame'].includes(image.role))
                 ? '起始和结束画面为创作约束，允许合理变化。' : '';
             const prompt = [description, frameConstraint].filter(Boolean).join('\n\n');
             const imageLines = images.map((image, index) => (index + 1) + '. ' + image.name + ' — ' + image.role);
+            const aspectLabel = aspect_ratio === 'original' ? '与原参考图保持一致的画幅比例' : aspect_ratio;
             const preview = [
                 'Infinite-Canvas 任务 ID：[创建任务时分配]',
-                '请将此旁聊命名为「IC 视频生成」。只生成一条视频并返回一个可下载 MP4。'
+                '只生成一条视频并返回一个可下载 MP4。'
                     + '如需确认、额度不足或不支持参数，请说明并停止。请勿购买额度、换账号或使用付费 API。',
-                '画面比例：' + aspect_ratio,
+                '画面比例：' + aspectLabel,
                 '时长：' + duration_sec + ' 秒',
                 '参考图（按上传顺序）：',
                 imageLines.join('\n') || '无',
@@ -747,10 +748,11 @@
                 <label>视频来源 <select class="select-lite video-provider">${videoProviderOptions(provider)}</select></label>
                 <div data-muse-account aria-live="polite"></div>
                 <div>参考图 · 起始画面和结束画面是创作约束，允许合理变化，每种最多一张。</div>
-                <div data-muse-images></div>
+                <div data-muse-images class="space-y-1.5"></div>
                 <div class="gen-settings-row">
                     <label>画幅 <select class="select-lite" data-muse-aspect>
-                        ${['16:9','9:16','1:1','4:3','3:4','21:9'].map(value => `<option>${value}</option>`).join('')}
+                        <option value="original">原画幅</option>
+                        ${['16:9','9:16','1:1','4:3','3:4','21:9'].map(value => `<option value="${value}">${value}</option>`).join('')}
                     </select></label>
                     <label>时长 <select class="select-lite" data-muse-duration>
                         <option value="5">5s</option><option value="10">10s</option>
@@ -776,7 +778,7 @@
             preview.addEventListener('toggle', syncPreview);
             const aspect = wrap.querySelector('[data-muse-aspect]');
             const duration = wrap.querySelector('[data-muse-duration]');
-            aspect.value = node.museAspect || '16:9';
+            aspect.value = node.museAspect || 'original';
             duration.value = node.museDuration || 5;
             aspect.onchange = () => { node.museAspect = aspect.value; syncPreview(); scheduleSave(); };
             duration.onchange = () => { node.museDuration = Number(duration.value); syncPreview(); scheduleSave(); };
@@ -787,10 +789,10 @@
                 if (!images.length) list.textContent = '连接图片节点来添加参考图。';
                 images.forEach((image, index) => {
                     const item = document.createElement('div');
-                    item.className = 'input-item';
-                    item.innerHTML = `<span class="input-index">${index + 1}</span>
-                        ${canvasPreviewImgHtml(image.path_or_url, 128)}
-                        <select class="select-lite" aria-label="参考图 ${index + 1} 角色">
+                    item.className = 'flex items-center gap-2 p-1.5 rounded-lg border border-slate-200 bg-slate-50/80 w-full box-border';
+                    item.innerHTML = `<span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-slate-800 text-white text-[10px] font-semibold shrink-0">${index + 1}</span>
+                        <div class="w-10 h-10 rounded overflow-hidden shrink-0 border border-slate-200 bg-white [&>img]:w-full [&>img]:h-full [&>img]:object-cover">${canvasPreviewImgHtml(image.path_or_url, 128)}</div>
+                        <select class="select-lite flex-1 min-w-0 text-xs" aria-label="参考图 ${index + 1} 角色">
                         ${Object.entries(roles).map(([role, label]) => `<option value="${role}">${label}</option>`).join('')}
                         </select>`;
                     const persist = () => {
