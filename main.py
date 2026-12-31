@@ -7991,7 +7991,7 @@ class MuseJobBody(BaseModel):
     output_node_id: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     aspect_ratio: str = Field(pattern=r"^(original|[1-9][0-9]*:[1-9][0-9]*)$")
-    duration_sec: int = Field(ge=1, le=10)
+    duration_sec: int = Field(ge=1, le=30)
     images: list[MuseImageBody] = Field(default_factory=list)
 
 
