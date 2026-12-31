@@ -413,8 +413,7 @@ class MuseVideoQueue:
             conversation = result.get("conversation")
             message_id = result.get("message_id")
             if not (isinstance(conversation, str) and THREAD_URL.fullmatch(conversation) and message_id
-                    and job.get("conversation") in (None, conversation)
-                    and job.get("message_id") in (None, message_id)):
+                    and job.get("conversation") in (None, conversation)):
                 return
             fields = {"conversation": conversation, "message_id": message_id}
             status = result.get("status", "waiting_reply")

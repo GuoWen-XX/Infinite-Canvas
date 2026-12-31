@@ -112,9 +112,11 @@ async function messages(page, job, conversation) {
   return page.evaluate(({marker, messageId, stop, path}) => {
     if (location.pathname !== path) return null;
     const rows = [...document.querySelectorAll('[role=log] > [data-message-id]')];
-    const matches = rows.filter(row => row.dataset.messageRole === 'user'
-      && row.innerText.split('\n').some(line => line.trim() === marker)
-      && (!messageId || row.dataset.messageId === messageId));
+    const byMarker = rows.filter(row => row.dataset.messageRole === 'user'
+      && row.innerText.split('\n').some(line => line.trim() === marker));
+    const matches = byMarker.length > 1 && messageId
+      ? byMarker.filter(row => row.dataset.messageId === messageId)
+      : byMarker;
     if (matches.length !== 1) return null;
     const sent = matches[0];
     const replies = [];
@@ -143,6 +145,18 @@ async function messages(page, job, conversation) {
           if (!attachments.some(item => item.resource === resource)) {
             attachments.push({message_id: row.dataset.messageId, index, video: true, resource});
           }
+        }
+      }
+      if (!attachments.some(item => item.message_id === row.dataset.messageId)
+          && /视频时长|video duration/i.test(row.innerText || '')) {
+        const imgs = [...row.querySelectorAll('img')];
+        if (imgs.length > 0) {
+          attachments.push({
+            message_id: row.dataset.messageId,
+            index: 0,
+            card: true,
+            resource: `card:${row.dataset.messageId}:0`,
+          });
         }
       }
     }
@@ -258,7 +272,7 @@ async function real(request) {
       return {...result, status: 'needs_action', message: '发现多个 MP4，请在原会话核对并导入'};
     }
     if (streaming) return {...result, status: 'waiting_reply'};
-    if (/正在生成|开始生成|generating (?:a|your|the) video/i.test(text)) {
+    if (/正在生成|开始生成|已提交生成|已提交.*视频|成片出来后|generating (?:a|your|the) video/i.test(text)) {
       return {...result, status: 'generating'};
     }
     if (text) return {...result, status: 'needs_action', message: 'Muse 已回复，请核对原会话'};
@@ -270,6 +284,34 @@ async function real(request) {
     if (!attachment || attachments.length !== 1) return failure('原附件无法唯一识别');
     const row = `[role="log"] > [data-message-id=${JSON.stringify(attachment.message_id)}]`;
     const selector = `${row} ${attachment.video ? 'video' : 'a[href]'} >> nth=${attachment.index}`;
+    if (attachment.card) {
+      await page.evaluate(({id, index}) => {
+        const row = [...document.querySelectorAll('[role=log] > [data-message-id]')]
+          .find(e => e.dataset.messageId === id);
+        const img = row?.querySelectorAll('img')[index];
+        if (img) img.click();
+      }, {id: attachment.message_id, index: attachment.index});
+      await page.waitForFunction(() => {
+        const v = document.querySelector('video');
+        return Boolean(v && (v.currentSrc || v.src));
+      }, null, {timeout: 15000});
+      const blob = await page.evaluate(async () => {
+        const v = document.querySelector('video');
+        const src = v?.currentSrc || v?.src;
+        if (!src) return null;
+        const res = await fetch(src);
+        const buf = new Uint8Array(await res.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) {
+          bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        }
+        return {b64: btoa(bin), bytes: buf.length};
+      });
+      await page.keyboard.press('Escape').catch(() => {});
+      if (!blob || !blob.bytes) return failure('视频卡片无法下载');
+      await writeFile(destination, Buffer.from(blob.b64, 'base64'));
+      return {ok: true};
+    }
     if (attachment.video) {
       const url = await page.evaluate(({id, index}) => {
         const row = [...document.querySelectorAll('[role=log] > [data-message-id]')]
