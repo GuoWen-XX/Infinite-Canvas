@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 # The bundled Windows Python starts with an isolated module search path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
+import muse_bridge_runner
 from muse_bridge_runner import MuseBridge
 from muse_video_queue import MuseJobError, MuseVideoQueue
 
@@ -69,7 +70,7 @@ def act(client, job, action, body=None):
 
 
 @pytest.mark.parametrize("method,route", [
-    ("get", "/status"), ("post", "/bind-account"), ("post", "/jobs"),
+    ("get", "/status"), ("post", "/open-login"), ("post", "/bind-account"), ("post", "/jobs"),
     ("get", "/jobs"), ("get", "/jobs/id"), ("post", "/jobs/id/check"),
     ("post", "/jobs/id/import"), ("post", "/jobs/id/cancel"), ("post", "/jobs/id/redownload"),
 ])
@@ -88,6 +89,112 @@ def test_current_verified_account_required(environment):
     response = client.post(PREFIX + "/bind-account", json={"account_id": "wrong", "account_label": "Muse Mock"})
     assert response.status_code == 409
     bind(client)
+
+
+@pytest.mark.parametrize("logged_in", [False, True])
+def test_open_login_local_reflects_mock_login_state(environment, monkeypatch, logged_in):
+    _, bridge, client = environment
+    monkeypatch.setenv("MUSE_BRIDGE_MOCK_LOGGED_IN", str(int(logged_in)))
+    response = client.post(PREFIX + "/open-login")
+    assert response.status_code == 200
+    live = response.json()
+    assert live["ok"] is True
+    assert live["logged_in"] is logged_in
+    assert live["needs_login"] is not logged_in
+    assert live["error_code"] is None
+    if logged_in:
+        assert live["message"] is None
+        assert live["account_id"] == "mock-account"
+    else:
+        assert live["message"] == "已在 ego-lite 中打开 Muse 页面，请完成登录"
+        assert live["quota_display"] is None and live["quota_unknown"] is True
+    assert bridge.calls == [("open_login", None)]
+
+
+def test_browser_unavailable_is_not_a_login_request(environment):
+    queue, bridge, client = environment
+    bind(client)
+    job = new_job(client)
+    unavailable = muse_bridge_runner.BROWSER_UNAVAILABLE
+    bridge.override["status"] = lambda: unavailable.copy()
+    live = client.get(PREFIX + "/status").json()
+    assert live["error_code"] == "browser_unavailable"
+    assert not live["needs_login"]
+    assert queue.step()
+    result = queue.get(job["id"])
+    assert result["status"] == "needs_action"
+    assert result["message"] == unavailable["message"]
+    assert ("open_login", None) not in bridge.calls
+
+
+@pytest.mark.parametrize("account", ["logged_out", "matching", "other"])
+def test_submit_opens_login_only_for_logged_out_account(environment, monkeypatch, account):
+    queue, bridge, client = environment
+    bind(client)
+    job = new_job(client)
+    if account == "logged_out":
+        monkeypatch.setenv("MUSE_BRIDGE_MOCK_LOGGED_IN", "0")
+    elif account == "other":
+        bridge.override["status"] = lambda: {"ok": True, "logged_in": True, "account_id": "other"}
+    bridge.calls.clear()
+    assert queue.step()
+    result = queue.get(job["id"])
+    if account == "logged_out":
+        assert bridge.calls == [("status", None), ("open_login", None)]
+        assert result["status"] == "needs_action"
+        assert result["message"] == "未检测到 Muse 登录态，已在浏览器打开 Muse 页面，请登录后点击继续检查"
+    elif account == "matching":
+        assert [action for action, _ in bridge.calls] == ["status", "prepare", "submit"]
+        assert result["status"] == "sent"
+        assert not result["message"]
+    else:
+        assert bridge.calls == [("status", None)]
+        assert result["status"] == "needs_action"
+        assert result["message"] == "当前 Muse 账号与队列绑定账号不一致，请切换账号后核对"
+
+
+@pytest.mark.parametrize("action", ["status", "open_login", "poll", "download", "submit", "prepare"])
+def test_bridge_retries_only_idempotent_actions_on_launch_failure(tmp_path, monkeypatch, action):
+    calls, delays = [], []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(command, 1, "", "Failed to connect to ego lite")
+        return subprocess.CompletedProcess(command, 0, 'IC_MUSE_RESULT {"ok": true}\n', "")
+
+    monkeypatch.setattr(muse_bridge_runner.subprocess, "run", run)
+    monkeypatch.setattr(muse_bridge_runner.time, "sleep", delays.append)
+    live = MuseBridge(tmp_path, mock=False)(action)
+    if action in {"submit", "prepare"}:
+        assert live["error_code"] == "browser_unavailable"
+        assert len(calls) == 1 and not delays
+    else:
+        assert live == {"ok": True}
+        assert len(calls) == 2 and delays == [2]
+
+
+@pytest.mark.parametrize("failure,expected,attempts", [
+    (FileNotFoundError, "browser_unavailable", 2),
+    (subprocess.TimeoutExpired, "browser_timeout", 1),
+    (ValueError, "bridge_error", 1),
+])
+def test_bridge_classifies_failures(tmp_path, monkeypatch, failure, expected, attempts):
+    calls, delays = [], []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if failure is subprocess.TimeoutExpired:
+            raise failure(command, kwargs["timeout"])
+        if failure is FileNotFoundError:
+            raise failure("ego-browser")
+        return subprocess.CompletedProcess(command, 1, "", "unexpected script error")
+
+    monkeypatch.setattr(muse_bridge_runner.subprocess, "run", run)
+    monkeypatch.setattr(muse_bridge_runner.time, "sleep", delays.append)
+    assert MuseBridge(tmp_path, mock=False)("status")["error_code"] == expected
+    assert len(calls) == attempts
+    assert delays == [2] * (attempts - 1)
 
 
 def test_ordered_uploads_duplicate_and_filtered_list(environment, tmp_path):

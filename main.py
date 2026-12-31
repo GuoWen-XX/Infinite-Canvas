@@ -8062,6 +8062,11 @@ def muse_video_status(queue=Depends(get_muse_queue)):
     return queue.status()
 
 
+@_muse_routes.post("/open-login")
+def muse_video_open_login(queue=Depends(get_muse_queue)):
+    return queue.open_login()
+
+
 @_muse_routes.post("/bind-account")
 def muse_video_bind(body: MuseAccountBody, queue=Depends(get_muse_queue)):
     try:

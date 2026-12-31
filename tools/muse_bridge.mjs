@@ -12,6 +12,14 @@ const COMPOSER = 'textarea[placeholder="消息"]';
 const SETTINGS = 'button[aria-label="设置"]';
 const THREAD_ROWS = 'nav[aria-label="旁聊"] [data-testid="hatch-thread-row"]';
 const failure = message => ({ok: false, message});
+const loggedOut = () => ({ok: true, logged_in: false, quota_display: null, quota_unknown: true});
+const browserUnavailable = () => ({
+  ok: false, error_code: 'browser_unavailable',
+  message: '无法启动或连接 ego-lite 浏览器，请确认浏览器已安装并可启动',
+});
+const loginStatus = live => live.ok && !live.logged_in ? {
+  ...live, needs_login: true, message: '已在 ego-lite 中打开 Muse 页面，请完成登录',
+} : live;
 
 function threadUrl(value) {
   const url = new URL(value, SITE);
@@ -20,10 +28,15 @@ function threadUrl(value) {
 }
 
 async function browserPage() {
-  const spaces = await listTaskSpaces();
-  const task = spaces.some(s => s.name === SPACE)
-    ? await useTaskSpace(SPACE) : await createTaskSpace(SPACE);
-  const page = task.page('p1');
+  let task, page;
+  try {
+    const spaces = await listTaskSpaces();
+    task = spaces.some(s => s.name === SPACE)
+      ? await useTaskSpace(SPACE) : await createTaskSpace(SPACE);
+    page = task.page('p1');
+  } catch {
+    return browserUnavailable();
+  }
   if (!/^https:\/\/muse\.ai(?:\/|$)/.test(await page.url())) await page.goto(SITE);
   return {task, page};
 }
@@ -48,7 +61,11 @@ async function account(task, page) {
     }
     await page.waitForSelector('role:button[name="退出"]', {timeout: 5000});
   } catch {
-    return {ok: true, logged_in: false, quota_display: null, quota_unknown: true};
+    const snapshot = await page.snapshot();
+    if (/\b(?:button|link)\b[^\r\n]*"(?:登录|登入|Log in|Sign in)(?:["\s]|$)/i.test(snapshot)) {
+      return loggedOut();
+    }
+    return {ok: false, error_code: 'bridge_error', message: '无法识别 Muse 登录状态，请检查浏览器页面'};
   }
 
   let center;
@@ -250,9 +267,13 @@ export async function findSent(page, job) {
 
 async function real(request) {
   const {action, job, destination} = request;
-  const {task, page} = await browserPage();
+  const browser = await browserPage();
+  if (!browser.page) return browser;
+  const {task, page} = browser;
   const live = await account(task, page);
   if (action === 'status') return live;
+  if (action === 'open_login') return loginStatus(live);
+  if (!live.ok) return {...live, definitely_not_sent: action === 'submit'};
   if (!live.logged_in || !live.account_id || live.account_id !== job.account_id) {
     return {...failure('请登录并核对已绑定的 Muse 账号'), definitely_not_sent: action === 'submit'};
   }
@@ -348,9 +369,13 @@ async function real(request) {
   return failure('Unknown Muse action');
 }
 
-async function mock({action, job, destination}) {
-  if (action === 'status') {
-    return {ok: true, logged_in: true, account_id: 'mock-account', account_label: 'Muse Mock', quota_display: 'mock'};
+async function mock({action, job, destination, logged_in}) {
+  if (action === 'status' || action === 'open_login') {
+    const loggedIn = logged_in ?? (process.env.MUSE_BRIDGE_MOCK_LOGGED_IN !== '0');
+    const live = loggedIn
+      ? {ok: true, logged_in: true, account_id: 'mock-account', account_label: 'Muse Mock', quota_display: 'mock'}
+      : loggedOut();
+    return action === 'open_login' ? loginStatus(live) : live;
   }
   const sent = {ok: true, conversation: job.conversation || `${SITE}/thread/mock-video`,
     message_id: `mock-${job.job_id}`};
@@ -371,7 +396,7 @@ export async function run(requestPath, useMock = false) {
     const request = JSON.parse(await readFile(new URL(requestPath), 'utf8'));
     result = await (useMock ? mock(request) : real(request));
   } catch {
-    result = failure('Muse 浏览器步骤失败，请核对原会话');
+    result = {...failure('Muse 浏览器步骤失败，请核对原会话'), error_code: 'bridge_error'};
   }
   console.log('IC_MUSE_RESULT ' + JSON.stringify(result));
 }

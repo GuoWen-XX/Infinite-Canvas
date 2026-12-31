@@ -138,14 +138,16 @@ class MuseVideoQueue:
     def _call(self, action, **fields):
         try:
             return self.bridge(action, **fields)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            return {"ok": False, "message": "Muse 浏览器连接中断或超时"}
+        except Exception:
+            return {"ok": False, "error_code": "bridge_error", "message": "Muse 浏览器连接中断或超时"}
 
     def _account_view(self, live):
         bound = self.state["account"]
         account_id = live.get("account_id")
         return {
             "ok": live.get("ok", False), "logged_in": live.get("logged_in", False),
+            "error_code": live.get("error_code"), "message": live.get("message"),
+            "needs_login": bool(live.get("ok") and not live.get("logged_in")),
             "account_id": account_id, "account_label": live.get("account_label"),
             "account_bound": bool(bound and account_id == bound["account_id"]),
             "quota_display": live.get("quota_display"),
@@ -158,6 +160,12 @@ class MuseVideoQueue:
     def status(self):
         with self.operation:
             live = self._call("status")
+            with self.lock:
+                return self._account_view(live)
+
+    def open_login(self):
+        with self.operation:
+            live = self._call("open_login")
             with self.lock:
                 return self._account_view(live)
 
@@ -355,11 +363,23 @@ class MuseVideoQueue:
 
     def _submit(self, job):
         live = self._call("status")
+        needs_login = live.get("ok") and not live.get("logged_in")
+        if needs_login:
+            with self.lock:
+                if job["status"] != "preparing" or self.closing.is_set():
+                    return
+            self._call("open_login")
         with self.lock:
             if job["status"] != "preparing" or self.closing.is_set():
                 return
-            if not (live.get("ok") and live.get("logged_in") and live.get("account_id") == job["account_id"]):
-                self._update(job, "needs_action", "Muse 登录失效或当前账号不匹配")
+            if not live.get("ok"):
+                self._update(job, "needs_action", live.get("message") or "Muse 浏览器连接中断或超时")
+                return
+            if needs_login:
+                self._update(job, "needs_action", "未检测到 Muse 登录态，已在浏览器打开 Muse 页面，请登录后点击继续检查")
+                return
+            if live.get("account_id") != job["account_id"]:
+                self._update(job, "needs_action", "当前 Muse 账号与队列绑定账号不一致，请切换账号后核对")
                 return
             if live.get("quota_exhausted"):
                 self._update(job, "needs_action", "Muse 显示额度不足")
