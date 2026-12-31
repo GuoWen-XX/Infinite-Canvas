@@ -82,7 +82,7 @@ function canvasVideoPreviewHtml(url, size=512, attrs=''){
 function canvasVideoFallbackHtml(url, attrs=''){
     const original = canvasOriginalMediaUrl(url);
     const src = canvasDisplayMediaUrl(original);
-    return `<video src="${escapeAttr(src)}" data-url="${escapeAttr(original)}" muted preload="metadata" playsinline disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"${attrs ? ` ${attrs}` : ''}></video>`;
+    return `<video src="${escapeAttr(src)}" data-url="${escapeAttr(original)}" preload="metadata" playsinline disablepictureinpicture controlslist="nodownload noplaybackrate noremoteplayback"${attrs ? ` ${attrs}` : ''}></video>`;
 }
 function canvasVideoPlayerHtml(url, attrs=''){
     const original = canvasOriginalMediaUrl(url);
@@ -4428,11 +4428,12 @@ async function fillImageNode(nodeId, files, opts={}){
 }
 function setImageNodeFromOutput(nodeId, url){
     const node = nodes.find(n => n.id === nodeId);
-    if(!node || node.type !== 'image' || !url || isVideoUrl(url) || isAudioUrl(url)) return;
+    const kind = mediaKindForRef(url);
+    if(!node || node.type !== 'image' || !url || !['image','video','audio'].includes(kind)) return;
     pushUndo();
     node.url = url;
     node.name = outputImageName(url);
-    node.mediaKind = 'image';
+    node.mediaKind = kind;
     render();
     scheduleSave();
 }
@@ -14368,9 +14369,10 @@ function navigateOutputLightbox(direction){
 }
 function createImageCardFromOutput(url, point){
     if(!ensureCanvas() || !url) return;
-    if(mediaKindForRef(url) !== 'image') return;
+    const mediaKind = mediaKindForRef(url);
+    if(!['image','video','audio'].includes(mediaKind)) return;
     const p = point || defaultPoint(0, 0);
-    nodes.push({id:uid('img'), type:'image', x:p.x, y:p.y, url, name:outputImageName(url)});
+    nodes.push({id:uid('img'), type:'image', x:p.x, y:p.y, url, name:outputImageName(url), mediaKind});
     render();
     scheduleSave();
 }
@@ -15016,6 +15018,7 @@ function openOutputLightbox(url, out){
                 ? `${outputLightboxVideo.videoWidth} x ${outputLightboxVideo.videoHeight}`
                 : 'Video', meta);
         };
+        outputLightboxVideo.muted = false;
         outputLightboxVideo.src = canvasDisplayMediaUrl(url, outputDownloadName(url));
         outputPreview.ondblclick = null;
         outputDownloadBtn.onclick = e => {
