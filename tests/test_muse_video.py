@@ -643,11 +643,17 @@ for (const original of [null, old]) {
         querySelectorAll: () => rows,
       };
       const assistant = {dataset: {messageRole: 'assistant'}, innerText: 'ready'};
-      rows.push(assistant);
+      const user = {dataset: {messageRole: 'user'}, innerText: value};
+      const unrelated = {dataset: {messageRole: 'user'}, innerText: value.split('。')[0]};
+      rows.push(unrelated, assistant);
       assert.equal(predicate(args), false);
-      rows.push({dataset: {messageRole: 'user'}, innerText: value});
+      rows.push(user);
       assert.equal(predicate(args), false);
-      rows.push(assistant);
+      rows.push({dataset: {messageRole: 'assistant'}, innerText: ' \n '});
+      assert.equal(predicate(args), false);
+      rows.push(unrelated, assistant);
+      assert.equal(predicate(args), false);
+      rows.splice(-2, 0, assistant);
       streaming = true;
       assert.equal(predicate(args), false);
       streaming = false;
@@ -675,6 +681,39 @@ for (const original of [null, old]) {
   assert.equal(await findSent(page, job), null);
   assert.equal(sends, 1);
   assert.equal(url, original || created);
+}
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script, bridge_url], check=True, timeout=15)
+
+
+def test_bridge_named_lookup_uncertainty_does_not_create_thread():
+    bridge_url = (Path(__file__).resolve().parents[1] / "tools/muse_bridge.mjs").as_uri()
+    script = r"""
+import assert from 'node:assert/strict';
+const {prepare} = await import(process.argv[1]);
+for (const scenario of ['click', 'wait', 'duplicate', 'sidebar-unavailable']) {
+  let clicks = 0;
+  let waits = 0;
+  const row = {querySelector: () => ({getAttribute: () => 'IC \u89c6\u9891\u751f\u6210'})};
+  globalThis.document = {
+    querySelector: () => scenario === 'sidebar-unavailable' ? null : {
+      closest: () => null, querySelector: () => null,
+    },
+    querySelectorAll: () => scenario === 'duplicate' ? [row, row] : [row],
+  };
+  const page = {
+    url: async () => 'https://muse.ai/',
+    evaluate: async (fn, args) => fn(args),
+    click: async () => { clicks++; if (scenario === 'click') throw Error('click failed'); },
+    waitForFunction: async () => { waits++; throw Error('navigation timeout'); },
+    goto: async () => assert.fail('Unexpected new thread navigation'),
+    press: async () => assert.fail('Unexpected initialization message'),
+  };
+  const result = await prepare(page, {job_id: 'test', images: [], structured_prompt: 'video draft'});
+  assert.equal(result.ok, false);
+  assert.match(result.message, /\u65e0\u6cd5\u6253\u5f00\u6216\u786e\u8ba4/);
+  assert.equal(clicks, Number(['click', 'wait'].includes(scenario)));
+  assert.equal(waits, Number(scenario === 'wait'));
 }
 """
     subprocess.run(["node", "--input-type=module", "-e", script, bridge_url], check=True, timeout=15)

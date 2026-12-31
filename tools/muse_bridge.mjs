@@ -116,23 +116,27 @@ async function account(task, page) {
 }
 
 async function openNamedThread(page) {
-  const index = await page.evaluate(({rows, name}) => {
-    const matching = [...document.querySelectorAll(rows)]
-      .map((row, index) => ({row, index}))
-      .filter(({row}) => row.querySelector('span[title]')?.getAttribute('title') === name);
-    if (matching.length > 1) return -2;
-    return matching[0]?.index ?? -1;
-  }, {rows: THREAD_ROWS, name: CHAT});
-  if (index === -2) throw new Error('找到多个同名旁聊，请先人工核对');
-  if (index < 0) return false;
   try {
+    const index = await page.evaluate(({rows, name}) => {
+      const sidebar = document.querySelector('nav[aria-label="旁聊"]');
+      if (!sidebar || sidebar.closest('[aria-busy="true"]') || sidebar.querySelector('[aria-busy="true"]')) {
+        return null;
+      }
+      const matching = [...document.querySelectorAll(rows)]
+        .map((row, index) => ({row, index}))
+        .filter(({row}) => row.querySelector('span[title]')?.getAttribute('title') === name);
+      if (matching.length > 1) return null;
+      return matching[0]?.index ?? -1;
+    }, {rows: THREAD_ROWS, name: CHAT});
+    if (index === -1) return 'missing';
+    if (!Number.isInteger(index) || index < 0) return 'unknown';
     await page.click(`${THREAD_ROWS} >> nth=${index}`);
     await page.waitForFunction(({rows, name}) => /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname)
       && document.querySelector(`${rows}[aria-current="page"] span[title]`)?.getAttribute('title') === name,
     {rows: THREAD_ROWS, name: CHAT}, {timeout: 10000});
-    return true;
+    return threadUrl(await page.url()) ? 'opened' : 'unknown';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 
@@ -208,17 +212,23 @@ async function createDedicatedThread(page) {
       undefined, {timeout: 25000});
     const conversation = threadUrl(await page.url());
     if (!conversation) return null;
-    await page.waitForFunction(({selector, stop, path}) => {
+    await page.waitForFunction(({selector, stop, path, initText}) => {
       const composer = document.querySelector(selector);
       if (location.pathname !== path || !composer?.getClientRects().length
           || composer.matches(':disabled,[readonly],[aria-disabled="true"]') || document.querySelector(stop)) {
         return false;
       }
       const rows = [...document.querySelectorAll('[role=log] > [data-message-id]')];
+      const normalize = text => (text || '').replace(/\s+/g, ' ').trim();
       const init = rows.findIndex(row => row.dataset.messageRole === 'user'
-        && row.innerText.includes('初始化专用视频生成旁聊'));
-      return init >= 0 && rows.slice(init + 1).some(row => row.dataset.messageRole === 'assistant');
-    }, {selector: COMPOSER, stop: STOP, path: new URL(conversation).pathname}, {timeout: 25000});
+        && normalize(row.innerText).includes(normalize(initText)));
+      if (init < 0) return false;
+      const replies = rows.slice(init + 1);
+      const nextUser = replies.findIndex(row => row.dataset.messageRole === 'user');
+      return replies.slice(0, nextUser < 0 ? replies.length : nextUser).some(row =>
+        row.dataset.messageRole === 'assistant' && (row.innerText || '').trim().length > 0);
+    }, {selector: COMPOSER, stop: STOP, path: new URL(conversation).pathname, initText: THREAD_INIT},
+    {timeout: 25000});
     return threadUrl(await page.url()) === conversation ? conversation : null;
   } catch {
     return null;
@@ -268,17 +278,16 @@ export async function prepare(page, job) {
       if (state === 'unknown') return unknownThread();
       if (state === 'accessible') conversation = expected;
     }
-    if (!conversation && await openNamedThread(page)) {
-      const candidate = threadUrl(await page.url());
-      const state = candidate ? await isThreadAccessible(page, candidate) : 'unknown';
-      if (state === 'unknown') return unknownThread();
-      if (state === 'accessible') {
-        conversation = candidate;
-        recreated = true;
-      }
-    }
     if (!conversation) {
-      conversation = await createDedicatedThread(page);
+      const named = await openNamedThread(page);
+      if (named === 'unknown') return failure('无法打开或确认已有专用 Muse 旁聊，请稍后重试');
+      if (named === 'opened') {
+        const candidate = threadUrl(await page.url());
+        if (!candidate || await isThreadAccessible(page, candidate) !== 'accessible') return unknownThread();
+        conversation = candidate;
+      } else {
+        conversation = await createDedicatedThread(page);
+      }
       recreated = true;
     }
     if (!conversation) return failure('无法自动创建专用 Muse 旁聊，请检查浏览器状态');
