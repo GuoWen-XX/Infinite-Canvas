@@ -285,31 +285,49 @@ async function real(request) {
     const row = `[role="log"] > [data-message-id=${JSON.stringify(attachment.message_id)}]`;
     const selector = `${row} ${attachment.video ? 'video' : 'a[href]'} >> nth=${attachment.index}`;
     if (attachment.card) {
-      await page.evaluate(({id, index}) => {
+      const {readdir, stat, copyFile} = await import('node:fs/promises');
+      const {homedir} = await import('node:os');
+      const {join} = await import('node:path');
+      const dlDir = join(homedir(), 'Downloads');
+      const beforeFiles = new Set((await readdir(dlDir).catch(() => [])).filter(f => /\.mp4$/i.test(f)));
+      const startedAt = Date.now() - 2000;
+      await page.evaluate((id) => {
         const row = [...document.querySelectorAll('[role=log] > [data-message-id]')]
           .find(e => e.dataset.messageId === id);
-        const img = row?.querySelectorAll('img')[index];
-        if (img) img.click();
-      }, {id: attachment.message_id, index: attachment.index});
-      await page.waitForFunction(() => {
-        const v = document.querySelector('video');
-        return Boolean(v && (v.currentSrc || v.src));
-      }, null, {timeout: 15000});
-      const blob = await page.evaluate(async () => {
-        const v = document.querySelector('video');
-        const src = v?.currentSrc || v?.src;
-        if (!src) return null;
-        const res = await fetch(src);
-        const buf = new Uint8Array(await res.arrayBuffer());
-        let bin = '';
-        for (let i = 0; i < buf.length; i += 0x8000) {
-          bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-        }
-        return {b64: btoa(bin), bytes: buf.length};
+        if (row) row.scrollIntoView();
+      }, attachment.message_id);
+      await new Promise(r => setTimeout(r, 800));
+      await page.click(`[role="log"] > [data-message-id=${JSON.stringify(attachment.message_id)}] button[aria-label="更多选项"]`);
+      await new Promise(r => setTimeout(r, 600));
+      const clickedSave = await page.evaluate(() => {
+        const item = [...document.querySelectorAll('[role="menuitem"], [role="menu"] button, [role="dialog"] button')]
+          .find(e => /^(保存|Save|下载|Download)$/i.test((e.innerText || '').trim()));
+        if (item) { item.click(); return true; }
+        return false;
       });
-      await page.keyboard.press('Escape').catch(() => {});
-      if (!blob || !blob.bytes) return failure('视频卡片无法下载');
-      await writeFile(destination, Buffer.from(blob.b64, 'base64'));
+      if (!clickedSave) return failure('未找到视频保存按钮');
+      const deadline = Date.now() + 45000;
+      let savedFile = null;
+      while (Date.now() < deadline) {
+        const entries = await readdir(dlDir).catch(() => []);
+        const candidates = [];
+        for (const name of entries) {
+          if (!/\.mp4$/i.test(name) || beforeFiles.has(name)) continue;
+          const full = join(dlDir, name);
+          const info = await stat(full).catch(() => null);
+          if (info && info.isFile() && info.size > 0 && info.mtimeMs >= startedAt) {
+            candidates.push({full, mtimeMs: info.mtimeMs, matchId: name.includes(job.job_id.slice(0, 12))});
+          }
+        }
+        candidates.sort((a, b) => Number(b.matchId) - Number(a.matchId) || b.mtimeMs - a.mtimeMs);
+        if (candidates.length > 0 && !entries.some(f => f.endsWith('.crdownload'))) {
+          savedFile = candidates[0].full;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      if (!savedFile) return failure('视频保存超时，未在下载目录找到 MP4');
+      await copyFile(savedFile, destination);
       return {ok: true};
     }
     if (attachment.video) {
