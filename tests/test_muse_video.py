@@ -497,7 +497,7 @@ def test_thread_recreation_preserves_historical_jobs_and_checks(environment, old
     old_url = f"https://muse.ai/thread/mock-{thread}"
     new_url = "https://muse.ai/thread/mock-recreated"
     old = new_job(client)
-    bridge.override["prepare"] = lambda **_: {"ok": True, "conversation": old_url}
+    bridge.override["prepare"] = lambda **_: {"ok": True, "conversation": old_url, "conversation_recreated": True}
     queue.step()
     queue.step()
     if old_status == "failed":
@@ -524,10 +524,10 @@ def test_thread_recreation_preserves_historical_jobs_and_checks(environment, old
 
 
 @pytest.mark.parametrize("flag", [{}, {"conversation_recreated": False}])
-def test_unexpected_prepare_thread_change_never_submits(environment, flag):
+@pytest.mark.parametrize("saved", [None, "https://muse.ai/thread/saved"])
+def test_unexpected_prepare_thread_change_never_submits(environment, flag, saved):
     queue, bridge, client = environment
     bind(client)
-    saved = "https://muse.ai/thread/saved"
     queue.state["account"]["conversation"] = saved
     bridge.override["prepare"] = lambda **_: {"ok": True, "conversation": "https://muse.ai/thread/other", **flag}
     job = new_job(client)
@@ -631,9 +631,30 @@ for (const original of [null, old]) {
     url: async () => url,
     goto: async destination => { url = destination; },
     waitForSelector: async () => {},
-    waitForFunction: async () => {},
-    evaluate: async (_, args) => {
-      if (args.path === '/thread/archived') return false;
+    waitForFunction: async (predicate, args, options) => {
+      if (!args?.stop) return;
+      assert.equal(options.timeout, 25000);
+      globalThis.location = new URL(created);
+      const composer = {getClientRects: () => [1], matches: () => false};
+      let streaming = false;
+      const rows = [];
+      globalThis.document = {
+        querySelector: selector => selector === args.selector ? composer : (streaming ? {} : null),
+        querySelectorAll: () => rows,
+      };
+      const assistant = {dataset: {messageRole: 'assistant'}, innerText: 'ready'};
+      rows.push(assistant);
+      assert.equal(predicate(args), false);
+      rows.push({dataset: {messageRole: 'user'}, innerText: value});
+      assert.equal(predicate(args), false);
+      rows.push(assistant);
+      streaming = true;
+      assert.equal(predicate(args), false);
+      streaming = false;
+      assert.equal(predicate(args), true);
+    },
+    evaluate: async (predicate, args) => {
+      if (predicate.name === 'threadPageState' && args.path === '/thread/archived') return 'missing';
       if (args.rows) return -1;
       return null;
     },
@@ -654,6 +675,61 @@ for (const original of [null, old]) {
   assert.equal(await findSent(page, job), null);
   assert.equal(sends, 1);
   assert.equal(url, original || created);
+}
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script, bridge_url], check=True, timeout=15)
+
+
+def test_bridge_requires_positive_evidence_before_replacing_saved_thread():
+    bridge_url = (Path(__file__).resolve().parents[1] / "tools/muse_bridge.mjs").as_uri()
+    script = r"""
+import assert from 'node:assert/strict';
+const {prepare} = await import(process.argv[1]);
+const origin = 'https://muse.ai';
+const saved = origin + '/thread/saved';
+const named = origin + '/thread/named';
+for (const scenario of ['timeout', 'disabled', 'redirect', 'login', 'missing', 'first']) {
+  let url = scenario === 'first' ? origin : saved;
+  let openedNamed = false;
+  const page = {
+    url: async () => url,
+    goto: async () => assert.fail('The first-time or explicitly missing path must reuse the named thread'),
+    click: async () => { openedNamed = true; url = named; },
+    waitForSelector: async () => {},
+    waitForFunction: async (fn, args, options) => {
+      if (fn.name !== 'threadPageState') return;
+      assert.equal(options.timeout, 6000);
+      if (!await page.evaluate(fn, args)) throw Error('timeout');
+    },
+    evaluate: async (fn, args) => {
+      if (fn.name !== 'threadPageState') return args.rows ? 0 : null;
+      const initial = !openedNamed;
+      if (initial && scenario === 'redirect') url = origin;
+      globalThis.location = new URL(url);
+      const warning = initial && ['missing', 'login'].includes(scenario) ? 'Conversation not found' : '';
+      globalThis.document = {
+        body: {cloneNode: () => ({textContent: warning, querySelectorAll: () => []})},
+        querySelectorAll: () => initial && scenario === 'login'
+          ? [{getClientRects: () => [1], textContent: 'Sign in'}] : [],
+        querySelector: () => initial && scenario === 'timeout' ? null : {
+          getClientRects: () => [1], matches: () => initial && scenario === 'disabled',
+        },
+      };
+      return fn(args);
+    },
+    fill: async () => {},
+    press: async () => assert.fail('The bridge must not initialize another thread'),
+  };
+  const job = {conversation: scenario === 'first' ? null : saved, job_id: 'test', images: [],
+    structured_prompt: 'video draft'};
+  const result = await prepare(page, job);
+  if (['missing', 'first'].includes(scenario)) {
+    assert.deepEqual(result, {ok: true, conversation: named, conversation_recreated: true});
+  } else {
+    assert.equal(result.ok, false);
+    assert.match(result.message, /无法确认/);
+    assert.equal(openedNamed, false);
+  }
 }
 """
     subprocess.run(["node", "--input-type=module", "-e", script, bridge_url], check=True, timeout=15)

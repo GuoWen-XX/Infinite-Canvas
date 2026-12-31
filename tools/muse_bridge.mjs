@@ -210,45 +210,71 @@ async function createDedicatedThread(page) {
     if (!conversation) return null;
     await page.waitForFunction(({selector, stop, path}) => {
       const composer = document.querySelector(selector);
-      return location.pathname === path && composer?.getClientRects().length && !document.querySelector(stop);
-    }, {selector: COMPOSER, stop: STOP, path: new URL(conversation).pathname}, {timeout: 15000});
+      if (location.pathname !== path || !composer?.getClientRects().length
+          || composer.matches(':disabled,[readonly],[aria-disabled="true"]') || document.querySelector(stop)) {
+        return false;
+      }
+      const rows = [...document.querySelectorAll('[role=log] > [data-message-id]')];
+      const init = rows.findIndex(row => row.dataset.messageRole === 'user'
+        && row.innerText.includes('初始化专用视频生成旁聊'));
+      return init >= 0 && rows.slice(init + 1).some(row => row.dataset.messageRole === 'assistant');
+    }, {selector: COMPOSER, stop: STOP, path: new URL(conversation).pathname}, {timeout: 25000});
     return threadUrl(await page.url()) === conversation ? conversation : null;
   } catch {
     return null;
   }
 }
 
+function threadPageState({selector, path}) {
+  if (location.origin !== 'https://muse.ai' || !document.body
+      || /\/(?:login|signin|auth)(?:\/|$)/i.test(location.pathname)) return false;
+  const loginPrompt = [...document.querySelectorAll('button, a, [role="button"]')].some(control =>
+    control.getClientRects().length && /^(?:登录|登入|登录或注册|log in|sign in)$/i.test(control.textContent.trim()));
+  if (loginPrompt) return false;
+  if (location.pathname !== path && /^\/thread\/(?!new$)[\w-]+$/.test(location.pathname)) return false;
+  const notices = document.body.cloneNode(true);
+  notices.querySelectorAll('[role="log"], nav, aside, script, style, template, [hidden], [aria-hidden="true"]')
+    .forEach(node => node.remove());
+  if (/找不到对话|对话不存在|对话已删除|此对话已归档|已删除|已归档|conversation not found|thread not found|(?:thread|conversation) (?:is|was|has been) (?:archived|deleted)/i.test(notices.textContent)) {
+    return 'missing';
+  }
+  const composer = document.querySelector(selector);
+  return location.pathname === path && composer?.getClientRects().length
+    && !composer.matches(':disabled,[readonly],[aria-disabled="true"]') ? 'accessible' : false;
+}
+
 async function isThreadAccessible(page, expectedUrl) {
   try {
     if (threadUrl(await page.url()) !== expectedUrl) await page.goto(expectedUrl);
-    await page.waitForSelector(COMPOSER, {timeout: 6000});
-    if (threadUrl(await page.url()) !== expectedUrl) return false;
-    return await page.evaluate(({selector, path}) => {
-      const composer = document.querySelector(selector);
-      if (location.pathname !== path || !composer || composer.matches(':disabled,[readonly],[aria-disabled="true"]')) {
-        return false;
-      }
-      const notices = document.body.cloneNode(true);
-      notices.querySelectorAll('[role="log"], nav, script, style').forEach(node => node.remove());
-      return !/找不到对话|对话不存在|已删除|已归档|conversation not found|thread not found|\barchived\b/i.test(notices.textContent);
-    }, {selector: COMPOSER, path: new URL(expectedUrl).pathname});
+    const args = {selector: COMPOSER, path: new URL(expectedUrl).pathname};
+    await page.waitForFunction(threadPageState, args, {timeout: 6000});
+    const state = await page.evaluate(threadPageState, args);
+    if (state === 'missing') return 'missing';
+    if (state === 'accessible' && threadUrl(await page.url()) === expectedUrl) return 'accessible';
   } catch {
-    return false;
+    return 'unknown';
   }
+  return 'unknown';
 }
 
 export async function prepare(page, job) {
   try {
     const expected = threadUrl(job.conversation);
+    const unknownThread = () => failure('无法确认原 Muse 旁聊状态，请稍后重试或核对浏览器');
     let recreated = false;
     let conversation = null;
-    if (expected && await isThreadAccessible(page, expected)) {
-      conversation = expected;
-    } else if (await openNamedThread(page)) {
+    if (job.conversation) {
+      const state = expected ? await isThreadAccessible(page, expected) : 'unknown';
+      if (state === 'unknown') return unknownThread();
+      if (state === 'accessible') conversation = expected;
+    }
+    if (!conversation && await openNamedThread(page)) {
       const candidate = threadUrl(await page.url());
-      if (candidate && await isThreadAccessible(page, candidate)) {
+      const state = candidate ? await isThreadAccessible(page, candidate) : 'unknown';
+      if (state === 'unknown') return unknownThread();
+      if (state === 'accessible') {
         conversation = candidate;
-        recreated = Boolean(job.conversation);
+        recreated = true;
       }
     }
     if (!conversation) {

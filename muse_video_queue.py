@@ -402,10 +402,10 @@ class MuseVideoQueue:
             allowed_change = recreated and not job.get("remote_pending") and not job.get("submitted_at")
             if not (prepared.get("ok") and isinstance(conversation, str)
                     and THREAD_URL.fullmatch(conversation)
-                    and (original is None or original == conversation or allowed_change)):
+                    and (original == conversation or allowed_change)):
                 self._update(job, "needs_action", prepared.get("message", "Muse 需要已保存的专用旁聊"))
                 return
-            if original is None or recreated:
+            if original != conversation:
                 self.state["account"]["conversation"] = conversation
             self._update(job, "submitting", remote_pending=True, submitted_at=now(), conversation=conversation)
             request = deepcopy(job)
