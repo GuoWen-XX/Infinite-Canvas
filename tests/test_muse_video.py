@@ -142,7 +142,9 @@ def test_submit_opens_login_only_for_logged_out_account(environment, monkeypatch
     if account == "logged_out":
         assert bridge.calls == [("status", None), ("open_login", None)]
         assert result["status"] == "needs_action"
-        assert result["message"] == "未检测到 Muse 登录态，已在浏览器打开 Muse 页面，请登录后点击继续检查"
+        assert result["message"] == "未检测到 Muse 登录态，已在浏览器打开 Muse 页面；请完成登录后撤销此任务并重新提交"
+        assert "继续检查" not in result["message"]
+        assert act(client, job, "cancel")["status"] == "cancelled"
     elif account == "matching":
         assert [action for action, _ in bridge.calls] == ["status", "prepare", "submit"]
         assert result["status"] == "sent"
@@ -151,6 +153,42 @@ def test_submit_opens_login_only_for_logged_out_account(environment, monkeypatch
         assert bridge.calls == [("status", None)]
         assert result["status"] == "needs_action"
         assert result["message"] == "当前 Muse 账号与队列绑定账号不一致，请切换账号后核对"
+
+
+@pytest.mark.parametrize("opened,message", [
+    ({"ok": False, "message": "ego-lite connection failed"}, "ego-lite connection failed"),
+    ({"ok": False}, "无法打开 Muse 登录页面，请检查 ego-lite 浏览器后撤销并重新提交"),
+    ({"ok": True, "logged_in": True, "account_id": "other"},
+     "当前 Muse 账号与队列绑定账号不一致，请切换账号后撤销并重新提交"),
+])
+def test_submit_uses_open_login_result(environment, opened, message):
+    queue, bridge, client = environment
+    bind(client)
+    job = new_job(client)
+    bridge.override["status"] = lambda: {"ok": True, "logged_in": False}
+    bridge.override["open_login"] = lambda: opened
+    bridge.calls.clear()
+    assert queue.step()
+    result = queue.get(job["id"])
+    assert result["status"] == "needs_action"
+    assert result["message"] == message
+    assert not result["remote_pending"]
+    assert bridge.calls == [("status", None), ("open_login", None)]
+
+
+def test_cancel_during_open_login_preserves_cancelled_job(environment):
+    queue, bridge, client = environment
+    bind(client)
+    job = new_job(client)
+    bridge.override["status"] = lambda: {"ok": True, "logged_in": False}
+
+    def open_login():
+        assert act(client, job, "cancel")["status"] == "cancelled"
+        return {"ok": False, "message": "ego-lite connection failed"}
+
+    bridge.override["open_login"] = open_login
+    assert queue.step()
+    assert queue.get(job["id"])["status"] == "cancelled"
 
 
 @pytest.mark.parametrize("action", ["status", "open_login", "poll", "download", "submit", "prepare"])

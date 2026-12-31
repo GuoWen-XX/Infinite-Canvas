@@ -368,7 +368,7 @@ class MuseVideoQueue:
             with self.lock:
                 if job["status"] != "preparing" or self.closing.is_set():
                     return
-            self._call("open_login")
+            opened = self._call("open_login")
         with self.lock:
             if job["status"] != "preparing" or self.closing.is_set():
                 return
@@ -376,7 +376,13 @@ class MuseVideoQueue:
                 self._update(job, "needs_action", live.get("message") or "Muse 浏览器连接中断或超时")
                 return
             if needs_login:
-                self._update(job, "needs_action", "未检测到 Muse 登录态，已在浏览器打开 Muse 页面，请登录后点击继续检查")
+                if not opened.get("ok"):
+                    message = opened.get("message") or "无法打开 Muse 登录页面，请检查 ego-lite 浏览器后撤销并重新提交"
+                elif opened.get("logged_in") and opened.get("account_id") != job["account_id"]:
+                    message = "当前 Muse 账号与队列绑定账号不一致，请切换账号后撤销并重新提交"
+                else:
+                    message = "未检测到 Muse 登录态，已在浏览器打开 Muse 页面；请完成登录后撤销此任务并重新提交"
+                self._update(job, "needs_action", message)
                 return
             if live.get("account_id") != job["account_id"]:
                 self._update(job, "needs_action", "当前 Muse 账号与队列绑定账号不一致，请切换账号后核对")
